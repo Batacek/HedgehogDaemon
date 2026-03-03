@@ -1,0 +1,41 @@
+[daemon]
+uuid = ""
+log_level = "info"
+
+[server]
+grpc_address = "0.0.0.0"
+grpc_port = 50051
+tls_mode = "optional"
+tls_cert_path = "./certs/cert.pem"
+tls_key_path = "./certs/key.pem"
+rate_limit_rpm = 300
+
+[storage]
+sqlite_path = "./data/daemon.db"
+service_configs_path = "./data/services/"
+plugin_path = "./plugins/"
+log_path = "./logs/services/"
+
+[metrics]
+collection_interval_seconds = 5
+ring_buffer_size = 1000
+retention_days = 7
+push_interval_seconds = 10
+push_buffer_max_mb = 100
+
+[logging]
+max_size_mb_per_service = 100
+rotation = "both"
+rotation_interval = "daily"
+
+[discovery]
+enabled = true
+broadcast_port = 50052
+ttl_seconds = 60
+
+[time_sync]
+max_drift_seconds = 30
+
+[cgroups]
+enabled = true
+version = "auto"
