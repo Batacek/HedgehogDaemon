@@ -1,16 +1,19 @@
 ﻿mod config;
 mod error;
 mod storage;
+mod grpc;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::ConfigLoader;
 use crate::storage::db::Database;
+use std::net::SocketAddr;
+use crate::grpc::service::MyDaemonService;
+use crate::grpc::hedgehog::v1::daemon_service_server::DaemonServiceServer;
+use tonic::transport::Server;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -65,7 +68,7 @@ async fn main() {
     }
 
     // Initialize SQLite database and run migrations
-    let _db = match Database::open(std::path::Path::new(&config.storage.sqlite_path)) {
+    let db = match Database::open(std::path::Path::new(&config.storage.sqlite_path)) {
         Ok(db) => {
             tracing::info!("SQLite database ready");
             db
@@ -76,33 +79,47 @@ async fn main() {
         }
     };
 
-    // Graceful shutdown flag
-    let is_shutting_down = Arc::new(AtomicBool::new(false));
+    let service = MyDaemonService::new();
 
-    tracing::info!(
-        "Daemon started successfully (gRPC port: {})",
-        config.server.grpc_port
-    );
+    let grpc_addr: SocketAddr = format!("0.0.0.0:{}", config.server.grpc_port).parse().expect("Invalid gRPC port");
 
-    // Wait for shutdown signal (SIGTERM / CTRL+C)
-    match tokio::signal::ctrl_c().await {
-        Ok(()) => {
+
+    let reflection_service = tonic_reflection::server::Builder::configure()
+        .register_encoded_file_descriptor_set(crate::grpc::FILE_DESCRIPTOR_SET)
+        .build()
+        .expect("Failed to build gRPC reflection service");
+
+    tracing::info!("Starting gRPC server on {}", grpc_addr);
+
+    let server_fut = Server::builder()
+        .add_service(reflection_service)
+        .add_service(DaemonServiceServer::new(service))
+        .serve(grpc_addr);
+
+    let mut server_handle = tokio::spawn(server_fut);
+
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
             tracing::info!("Shutdown signal received");
         }
-        Err(e) => {
-            tracing::error!("Failed to listen for shutdown signal: {}", e);
+        result = (&mut server_handle) => {
+            if let Err(e) = result {
+                tracing::warn!("gRPC server panicked: {:?}", e);
+            } else {
+                tracing::info!("gRPC server stopped");
+            }
         }
-    }
+    };
+
+    server_handle.abort();
+    tracing::info!("gRPC server shut down");
 
     // --- Graceful shutdown sequence ---
-    is_shutting_down.store(true, Ordering::SeqCst);
     tracing::info!("Starting graceful shutdown...");
 
-    // TODO: Stop accepting new gRPC connections
-    // TODO: Wait for in-flight requests to complete
     // TODO: Stop MetricsCollector, final flush
     // TODO: Stop WASM plugins
-    // TODO: Close SQLite
+    // TODO: Close SQLite (db drops here)
 
     tracing::info!("Hedgehog Daemon shut down cleanly");
 }
