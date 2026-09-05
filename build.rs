@@ -8,12 +8,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Use a vendored protoc binary unless the environment already provides one,
     // so the project builds out of the box on Windows/macOS/Linux without a
     // system-wide protobuf-compiler installation.
-    if env::var_os("PROTOC").is_none() {
-        if let Ok(protoc) = protoc_bin_vendored::protoc_bin_path() {
-            // Safe: the build script runs single-threaded at this point.
-            unsafe {
-                env::set_var("PROTOC", protoc);
-            }
+    if env::var_os("PROTOC").is_none()
+        && let Ok(protoc) = protoc_bin_vendored::protoc_bin_path()
+    {
+        // Safe: the build script runs single-threaded at this point.
+        unsafe {
+            env::set_var("PROTOC", protoc);
         }
     }
 
