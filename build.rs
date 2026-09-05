@@ -25,7 +25,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Ensure the hedgehog directory exists and create mod.rs
     fs::create_dir_all("src/grpc/hedgehog")?;
-    fs::write("src/grpc/hedgehog/mod.rs", "#[path = \"../hedgehog.v1.rs\"] pub mod v1;")?;
+    // Generated code is not ours to lint; `ErrorCode` alone already trips
+    // `clippy::enum_variant_names` because every variant starts with `Error`.
+    fs::write(
+        "src/grpc/hedgehog/mod.rs",
+        "#[path = \"../hedgehog.v1.rs\"]
+#[allow(clippy::all)]
+pub mod v1;
+",
+    )?;
 
     println!("cargo:rerun-if-changed=proto/hedgehog.proto");
     println!("cargo:rerun-if-changed=proto");
