@@ -1,5 +1,8 @@
 ﻿use thiserror::Error;
 
+/// Variants are constructed as the daemon gains functionality. Keeping the
+/// taxonomy stable is worth more than trimming it to today's code paths.
+#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub enum DaemonError {
     #[error("Configuration error: {0}")]

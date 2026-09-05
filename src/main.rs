@@ -67,8 +67,9 @@ async fn main() {
         std::process::exit(1);
     }
 
-    // Initialize SQLite database and run migrations
-    let db = match Database::open(std::path::Path::new(&config.storage.sqlite_path)) {
+    // Initialize SQLite database and run migrations. The handle is held open for
+    // the lifetime of the process; wiring it into the gRPC service comes later.
+    let _db = match Database::open(std::path::Path::new(&config.storage.sqlite_path)) {
         Ok(db) => {
             tracing::info!("SQLite database ready");
             db

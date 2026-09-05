@@ -112,6 +112,9 @@ impl Database {
     }
 
     /// Returns a reference to the underlying SQLite connection.
+    // Exercised by the tests below; production callers arrive once the gRPC
+    // service holds the database.
+    #[allow(dead_code)]
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
