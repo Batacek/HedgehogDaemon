@@ -10,7 +10,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::config::ConfigLoader;
 use crate::storage::db::Database;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use crate::grpc::service::MyDaemonService;
 use crate::grpc::hedgehog::v1::daemon_service_server::DaemonServiceServer;
 use tonic::transport::Server;
@@ -82,7 +82,19 @@ async fn main() {
 
     let service = MyDaemonService::new();
 
-    let grpc_addr: SocketAddr = format!("0.0.0.0:{}", config.server.grpc_port).parse().expect("Invalid gRPC port");
+    // Validated at load time, so this only fails if the config was swapped underneath us.
+    let grpc_ip: IpAddr = match config.server.grpc_address.parse() {
+        Ok(ip) => ip,
+        Err(e) => {
+            tracing::error!(
+                "Invalid server.grpc_address '{}': {}",
+                config.server.grpc_address,
+                e
+            );
+            std::process::exit(1);
+        }
+    };
+    let grpc_addr = SocketAddr::new(grpc_ip, config.server.grpc_port);
 
 
     let reflection_service = tonic_reflection::server::Builder::configure()
@@ -92,28 +104,17 @@ async fn main() {
 
     tracing::info!("Starting gRPC server on {}", grpc_addr);
 
-    let server_fut = Server::builder()
+    let server = Server::builder()
         .add_service(reflection_service)
         .add_service(DaemonServiceServer::new(service))
-        .serve(grpc_addr);
+        .serve_with_shutdown(grpc_addr, shutdown_signal());
 
-    let mut server_handle = tokio::spawn(server_fut);
+    if let Err(e) = server.await {
+        tracing::error!("gRPC server failed: {}", e);
+        std::process::exit(1);
+    }
 
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("Shutdown signal received");
-        }
-        result = (&mut server_handle) => {
-            if let Err(e) = result {
-                tracing::warn!("gRPC server panicked: {:?}", e);
-            } else {
-                tracing::info!("gRPC server stopped");
-            }
-        }
-    };
-
-    server_handle.abort();
-    tracing::info!("gRPC server shut down");
+    tracing::info!("gRPC server stopped accepting connections");
 
     // --- Graceful shutdown sequence ---
     tracing::info!("Starting graceful shutdown...");
@@ -123,4 +124,45 @@ async fn main() {
     // TODO: Close SQLite (db drops here)
 
     tracing::info!("Hedgehog Daemon shut down cleanly");
+}
+
+/// Resolves once the process is asked to stop.
+///
+/// Ctrl+C is handled on every platform; on Unix SIGTERM is handled too, because
+/// that is what service managers send and ignoring it would mean being killed
+/// mid-request instead of shutting down cleanly.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => tracing::info!("Received Ctrl+C"),
+            Err(e) => {
+                tracing::error!("Failed to listen for Ctrl+C: {}", e);
+                // Leave shutdown to the other branch rather than stopping now.
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+                tracing::info!("Received SIGTERM");
+            }
+            Err(e) => {
+                tracing::error!("Failed to listen for SIGTERM: {}", e);
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }

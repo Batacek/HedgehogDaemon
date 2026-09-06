@@ -1,4 +1,5 @@
 ﻿use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -85,7 +86,7 @@ impl Default for Config {
                 log_level: "info".to_string(),
             },
             server: ServerConfig {
-                grpc_address: "0.0.0.0".to_string(),
+                grpc_address: "127.0.0.1".to_string(),
                 grpc_port: 50051,
                 tls_mode: "optional".to_string(),
                 tls_cert_path: "./certs/cert.pem".to_string(),
@@ -161,6 +162,13 @@ impl ConfigLoader {
             return Err(DaemonError::Config(
                 "gRPC port must be greater than 0".to_string(),
             ));
+        }
+
+        if config.server.grpc_address.parse::<IpAddr>().is_err() {
+            return Err(DaemonError::Config(format!(
+                "Invalid grpc_address '{}'. Expected an IP address, e.g. 127.0.0.1 or 0.0.0.0",
+                config.server.grpc_address
+            )));
         }
 
         let valid_levels = ["trace", "debug", "info", "warn", "error"];
@@ -266,6 +274,20 @@ mod tests {
         let mut cfg = valid_config();
         cfg.server.tls_mode = "yes".to_string();
         assert!(ConfigLoader::validate(&cfg).is_err());
+    }
+
+    #[test]
+    fn test_invalid_grpc_address_fails() {
+        let mut cfg = valid_config();
+        cfg.server.grpc_address = "not-an-ip".to_string();
+        assert!(ConfigLoader::validate(&cfg).is_err());
+    }
+
+    #[test]
+    fn test_grpc_address_accepts_ipv6() {
+        let mut cfg = valid_config();
+        cfg.server.grpc_address = "::1".to_string();
+        assert!(ConfigLoader::validate(&cfg).is_ok());
     }
 
     #[test]

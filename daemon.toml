@@ -3,7 +3,9 @@ uuid = ""
 log_level = "info"
 
 [server]
-grpc_address = "0.0.0.0"
+# Loopback by default. The daemon has no TLS and no rate limiting yet, so it
+# should not listen on every interface until you have decided how to expose it.
+grpc_address = "127.0.0.1"
 grpc_port = 50051
 tls_mode = "optional"
 tls_cert_path = "./certs/cert.pem"
