@@ -222,11 +222,11 @@ impl ConfigLoader {
                 Some(path)
             };
 
-            if let Some(dir) = dir {
-                if !dir.exists() {
-                    fs::create_dir_all(&dir)?;
-                    tracing::info!("Created directory: {}", dir.display());
-                }
+            if let Some(dir) = dir
+                && !dir.exists()
+            {
+                fs::create_dir_all(&dir)?;
+                tracing::info!("Created directory: {}", dir.display());
             }
         }
 
