@@ -41,6 +41,7 @@ impl DaemonService for MyDaemonService {
             status: pb::Status::Ok as i32,
             error_code: pb::ErrorCode::ErrorNone as i32,
             uptime: self.uptime_seconds(),
+            protocol_version: crate::grpc::PROTOCOL_VERSION.to_string(),
         };
         Ok(Response::new(response))
     }
