@@ -59,7 +59,6 @@ async fn main() {
         .init();
 
     tracing::info!("Hedgehog Daemon v{}", VERSION);
-    tracing::info!("Daemon UUID: {}", config.daemon.uuid);
 
     // Ensure required directories exist
     if let Err(e) = ConfigLoader::ensure_directories(&config) {
@@ -67,9 +66,8 @@ async fn main() {
         std::process::exit(1);
     }
 
-    // Initialize SQLite database and run migrations. The handle is held open for
-    // the lifetime of the process; wiring it into the gRPC service comes later.
-    let _db = match Database::open(std::path::Path::new(&config.storage.sqlite_path)) {
+    // Initialize SQLite database and run migrations.
+    let db = match Database::open(std::path::Path::new(&config.storage.sqlite_path)) {
         Ok(db) => {
             tracing::info!("SQLite database ready");
             db
@@ -80,7 +78,18 @@ async fn main() {
         }
     };
 
-    let service = MyDaemonService::new();
+    // The daemon's identity lives in the database, not in daemon.toml, so it
+    // survives config edits and cannot be duplicated by copying the config file.
+    let daemon_uuid = match db.load_or_create_daemon_uuid() {
+        Ok(uuid) => uuid,
+        Err(e) => {
+            tracing::error!("Failed to determine daemon UUID: {}", e);
+            std::process::exit(1);
+        }
+    };
+    tracing::info!("Daemon UUID: {}", daemon_uuid);
+
+    let service = MyDaemonService::new(db.clone(), daemon_uuid);
 
     // Validated at load time, so this only fails if the config was swapped underneath us.
     let grpc_ip: IpAddr = match config.server.grpc_address.parse() {
