@@ -1,5 +1,6 @@
 [daemon]
-uuid = ""
+# The daemon's UUID is generated on first run and kept in the database;
+# this file is only ever read.
 log_level = "info"
 
 [server]

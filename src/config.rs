@@ -3,7 +3,6 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::error::{DaemonError, Result};
 
@@ -22,7 +21,6 @@ pub struct Config {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonConfig {
-    pub uuid: String,
     pub log_level: String,
 }
 
@@ -82,7 +80,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             daemon: DaemonConfig {
-                uuid: String::new(),
                 log_level: "info".to_string(),
             },
             server: ServerConfig {
@@ -130,8 +127,11 @@ impl Default for Config {
 pub struct ConfigLoader;
 
 impl ConfigLoader {
-    /// Loads configuration from the given file. If `daemon.uuid` is empty,
-    /// generates a new UUID and writes it back to the file.
+    /// Loads and validates configuration from the given file.
+    ///
+    /// The file is only ever read. Machine-generated state such as the daemon's
+    /// UUID lives in the database, so an operator can keep `daemon.toml` under
+    /// their own version control without the daemon editing it underneath them.
     pub fn load(path: &Path) -> Result<Config> {
         if !path.exists() {
             return Err(DaemonError::Config(format!(
@@ -141,16 +141,9 @@ impl ConfigLoader {
         }
 
         let content = fs::read_to_string(path)?;
-        let mut config: Config = toml::from_str(&content)?;
+        let config: Config = toml::from_str(&content)?;
 
         Self::validate(&config)?;
-
-        // Generate and persist a new UUID if not set
-        if config.daemon.uuid.is_empty() {
-            config.daemon.uuid = Uuid::new_v4().to_string();
-            tracing::info!("Generated new daemon UUID: {}", config.daemon.uuid);
-            Self::save(path, &config)?;
-        }
 
         tracing::info!("Configuration loaded from: {}", path.display());
         Ok(config)
@@ -203,13 +196,6 @@ impl ConfigLoader {
             )));
         }
 
-        Ok(())
-    }
-
-    /// Saves configuration back to the TOML file (used when generating UUID).
-    fn save(path: &Path, config: &Config) -> Result<()> {
-        let content = toml::to_string_pretty(config)?;
-        fs::write(path, content)?;
         Ok(())
     }
 

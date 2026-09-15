@@ -4,30 +4,33 @@ use tonic::{Request, Response, Status};
 
 use crate::grpc::hedgehog::v1 as pb;
 use crate::grpc::hedgehog::v1::daemon_service_server::DaemonService;
+use crate::storage::db::Database;
 
 /// gRPC service implementation for the Hedgehog Daemon.
 #[derive(Clone, Debug)]
 pub struct MyDaemonService {
     /// Process start time, used to compute uptime.
     started_at: Instant,
+    /// Shared handle to the daemon's SQLite database.
+    #[allow(dead_code)]
+    db: Database,
+    /// This daemon's stable identity, read from the database at startup.
+    #[allow(dead_code)]
+    daemon_uuid: String,
 }
 
 impl MyDaemonService {
-    pub fn new() -> Self {
+    pub fn new(db: Database, daemon_uuid: String) -> Self {
         Self {
             started_at: Instant::now(),
+            db,
+            daemon_uuid,
         }
     }
 
     /// Seconds elapsed since the daemon started.
     fn uptime_seconds(&self) -> i64 {
         self.started_at.elapsed().as_secs() as i64
-    }
-}
-
-impl Default for MyDaemonService {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
