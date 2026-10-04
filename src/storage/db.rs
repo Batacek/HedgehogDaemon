@@ -80,6 +80,33 @@ impl Database {
         Ok(uuid)
     }
 
+    /// Whether any panel has completed pairing with this daemon.
+    pub fn has_trusted_panels(&self) -> Result<bool> {
+        self.with_connection(|conn| {
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM trusted_panels)", [], |row| {
+                row.get(0)
+            })
+        })
+    }
+
+    /// Stores the hash of a new pairing code and discards any unused one, so at
+    /// most one code works at a time. Returns when the new code expires, in UTC.
+    pub fn replace_pairing_code(&self, code_hash: &str, ttl_minutes: i64) -> Result<String> {
+        self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM one_time_codes WHERE used = 0", [])?;
+            let expires_at: String = tx.query_row(
+                "INSERT INTO one_time_codes (code_hash, created_at, expires_at)
+                 VALUES (?1, datetime('now'), datetime('now', ?2))
+                 RETURNING expires_at",
+                rusqlite::params![code_hash, format!("+{ttl_minutes} minutes")],
+                |row| row.get(0),
+            )?;
+            tx.commit()?;
+            Ok(expires_at)
+        })
+    }
+
     /// Runs all database migrations, creating tables if they don't exist.
     fn run_migrations(&self) -> Result<()> {
         self.with_connection(|conn| {
@@ -105,6 +132,10 @@ impl Database {
 
         if current_version < 2 {
             self.migrate_v2()?;
+        }
+
+        if current_version < 3 {
+            self.migrate_v3()?;
         }
 
         Ok(())
@@ -198,6 +229,36 @@ impl Database {
         tracing::info!("Applied database migration v2");
         Ok(())
     }
+
+    /// Migration v3 — pairing codes are stored as hashes, never in plaintext.
+    ///
+    /// Nothing has ever written to `one_time_codes`, so it is recreated rather
+    /// than altered. The partial unique index lets at most one unused code exist.
+    fn migrate_v3(&self) -> Result<()> {
+        self.with_connection(|conn| {
+            conn.execute_batch(
+                "
+            DROP TABLE IF EXISTS one_time_codes;
+
+            CREATE TABLE one_time_codes (
+                code_hash    TEXT PRIMARY KEY,
+                created_at   TEXT NOT NULL,
+                expires_at   TEXT NOT NULL,
+                used         INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE UNIQUE INDEX one_time_codes_single_unused
+                ON one_time_codes (used) WHERE used = 0;
+
+            INSERT INTO schema_version (version, applied_at)
+            VALUES (3, datetime('now'));
+            ",
+            )
+        })?;
+
+        tracing::info!("Applied database migration v3");
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -214,6 +275,11 @@ mod tests {
         db
     }
 
+    fn count(db: &Database, sql: &str) -> i64 {
+        db.with_connection(|c| c.query_row(sql, [], |r| r.get(0)))
+            .unwrap()
+    }
+
     #[test]
     fn test_migrations_run_without_error() {
         let _ = open_test_db();
@@ -222,12 +288,7 @@ mod tests {
     #[test]
     fn test_schema_version_after_migration() {
         let db = open_test_db();
-        let version: i64 = db
-            .with_connection(|c| {
-                c.query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
-            })
-            .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(count(&db, "SELECT MAX(version) FROM schema_version"), 3);
     }
 
     #[test]
@@ -267,5 +328,63 @@ mod tests {
         let uuid = db.load_or_create_daemon_uuid().unwrap();
         let clone = db.clone();
         assert_eq!(clone.load_or_create_daemon_uuid().unwrap(), uuid);
+    }
+
+    #[test]
+    fn test_has_trusted_panels_follows_the_table() {
+        let db = open_test_db();
+        assert!(!db.has_trusted_panels().unwrap());
+
+        db.with_connection(|c| {
+            c.execute(
+                "INSERT INTO trusted_panels (id, display_name, token_hash, added_at)
+                 VALUES ('panel', 'Panel', 'hash', datetime('now'))",
+                [],
+            )
+        })
+        .unwrap();
+
+        assert!(db.has_trusted_panels().unwrap());
+    }
+
+    #[test]
+    fn test_replace_pairing_code_keeps_a_single_unused_code() {
+        let db = open_test_db();
+        db.replace_pairing_code("first", 15).unwrap();
+        db.replace_pairing_code("second", 15).unwrap();
+
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM one_time_codes WHERE used = 0"), 1);
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM one_time_codes WHERE code_hash = 'second'"),
+            1
+        );
+    }
+
+    #[test]
+    fn test_replace_pairing_code_keeps_used_codes() {
+        let db = open_test_db();
+        db.replace_pairing_code("spent", 15).unwrap();
+        db.with_connection(|c| c.execute("UPDATE one_time_codes SET used = 1", []))
+            .unwrap();
+
+        db.replace_pairing_code("fresh", 15).unwrap();
+
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM one_time_codes"), 2);
+    }
+
+    #[test]
+    fn test_database_refuses_a_second_unused_code() {
+        let db = open_test_db();
+        db.replace_pairing_code("first", 15).unwrap();
+
+        let result = db.with_connection(|c| {
+            c.execute(
+                "INSERT INTO one_time_codes (code_hash, created_at, expires_at)
+                 VALUES ('sneaky', datetime('now'), datetime('now'))",
+                [],
+            )
+        });
+
+        assert!(result.is_err());
     }
 }
