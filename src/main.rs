@@ -144,7 +144,7 @@ async fn main() {
         }
     }
 
-    let service = MyDaemonService::new(db.clone(), daemon_uuid);
+    let service = MyDaemonService::new(db.clone(), daemon_uuid, code_file);
 
     // Validated at load time, so this only fails if the config was swapped underneath us.
     let grpc_ip: IpAddr = match config.server.grpc_address.parse() {
