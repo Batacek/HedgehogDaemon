@@ -1,11 +1,12 @@
-﻿mod config;
+mod config;
 mod error;
+mod pairing;
 mod storage;
 mod grpc;
 
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::ConfigLoader;
@@ -22,12 +23,21 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[command(name = "hedgehog-daemon", version, about)]
 struct Cli {
     /// Path to the configuration file
-    #[arg(short, long, default_value = "daemon.toml")]
+    #[arg(short, long, default_value = "daemon.toml", global = true)]
     config: PathBuf,
 
     /// Enable debug logging (overrides config)
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     debug: bool,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Issue a new one-time pairing code, replacing any unused one, and exit
+    Pair,
 }
 
 #[tokio::main]
@@ -43,9 +53,12 @@ async fn main() {
         }
     };
 
-    // Initialize tracing subscriber
+    // Initialize tracing subscriber. `pair` exists to show a code, so it only logs
+    // problems unless asked for more.
     let log_level = if cli.debug {
         "debug".to_string()
+    } else if matches!(cli.command, Some(Command::Pair)) {
+        "warn".to_string()
     } else {
         config.daemon.log_level.clone()
     };
@@ -78,6 +91,25 @@ async fn main() {
         }
     };
 
+    let code_file = pairing::code_file_path(&config.storage.sqlite_path);
+
+    if matches!(cli.command, Some(Command::Pair)) {
+        match pairing::issue(&db, &code_file) {
+            Ok(issued) => {
+                println!();
+                println!("Pairing code: {}", issued.code);
+                println!("Valid until:  {} UTC, single use", issued.expires_at);
+                println!("Written to:   {}", issued.file.display());
+                println!("Any code issued before this one no longer works.");
+                return;
+            }
+            Err(e) => {
+                tracing::error!("Failed to issue a pairing code: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
     // The daemon's identity lives in the database, not in daemon.toml, so it
     // survives config edits and cannot be duplicated by copying the config file.
     let daemon_uuid = match db.load_or_create_daemon_uuid() {
@@ -88,6 +120,29 @@ async fn main() {
         }
     };
     tracing::info!("Daemon UUID: {}", daemon_uuid);
+
+    // An unpaired daemon issues a fresh code on every start, so the operator always
+    // has a working one at hand rather than one that expired before they got to it.
+    match db.has_trusted_panels() {
+        Ok(true) => {}
+        Ok(false) => match pairing::issue(&db, &code_file) {
+            Ok(issued) => tracing::info!(
+                "No panel is paired yet. Pairing code: {} (valid until {} UTC, single use). \
+                 Also written to {}; run `hedgehog-daemon pair` for a new one.",
+                issued.code,
+                issued.expires_at,
+                issued.file.display()
+            ),
+            Err(e) => {
+                tracing::error!("Failed to issue a pairing code: {}", e);
+                std::process::exit(1);
+            }
+        },
+        Err(e) => {
+            tracing::error!("Failed to check for paired panels: {}", e);
+            std::process::exit(1);
+        }
+    }
 
     let service = MyDaemonService::new(db.clone(), daemon_uuid);
 
