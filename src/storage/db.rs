@@ -107,6 +107,68 @@ impl Database {
         })
     }
 
+    /// Spends the pairing code with this hash, if it is unused and unexpired, and
+    /// trusts the panel with the given token hash. A panel that was already trusted
+    /// keeps its entry and gets the new token in place of the old one.
+    ///
+    /// A code that does not match counts as a failed attempt against the current
+    /// code; after `max_failed_attempts` of them the current code is discarded, so
+    /// it cannot be guessed by trying.
+    pub fn redeem_pairing_code(
+        &self,
+        code_hash: &str,
+        panel: &NewTrustedPanel,
+        max_failed_attempts: i64,
+    ) -> Result<Redemption> {
+        self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+
+            let spent = tx.execute(
+                "UPDATE one_time_codes SET used = 1
+                 WHERE code_hash = ?1 AND used = 0 AND expires_at > datetime('now')",
+                [code_hash],
+            )?;
+
+            if spent == 0 {
+                let failed: Option<i64> = tx
+                    .query_row(
+                        "UPDATE one_time_codes SET failed_attempts = failed_attempts + 1
+                         WHERE used = 0 AND expires_at > datetime('now')
+                         RETURNING failed_attempts",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+
+                let discarded = matches!(failed, Some(n) if n >= max_failed_attempts);
+                if discarded {
+                    tx.execute("DELETE FROM one_time_codes WHERE used = 0", [])?;
+                }
+
+                tx.commit()?;
+                return Ok(Redemption::Rejected { discarded });
+            }
+
+            let replaced: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM trusted_panels WHERE id = ?1)",
+                [&panel.id],
+                |row| row.get(0),
+            )?;
+
+            tx.execute(
+                "INSERT INTO trusted_panels (id, display_name, token_hash, added_at)
+                 VALUES (?1, ?2, ?3, datetime('now'))
+                 ON CONFLICT (id) DO UPDATE SET
+                     display_name = excluded.display_name,
+                     token_hash   = excluded.token_hash",
+                rusqlite::params![panel.id, panel.display_name, panel.token_hash],
+            )?;
+
+            tx.commit()?;
+            Ok(Redemption::Trusted { replaced })
+        })
+    }
+
     /// Runs all database migrations, creating tables if they don't exist.
     fn run_migrations(&self) -> Result<()> {
         self.with_connection(|conn| {
@@ -136,6 +198,10 @@ impl Database {
 
         if current_version < 3 {
             self.migrate_v3()?;
+        }
+
+        if current_version < 4 {
+            self.migrate_v4()?;
         }
 
         Ok(())
@@ -259,6 +325,43 @@ impl Database {
         tracing::info!("Applied database migration v3");
         Ok(())
     }
+
+    /// Migration v4 — counts wrong guesses against the current pairing code.
+    fn migrate_v4(&self) -> Result<()> {
+        self.with_connection(|conn| {
+            conn.execute_batch(
+                "
+            ALTER TABLE one_time_codes
+                ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0;
+
+            INSERT INTO schema_version (version, applied_at)
+            VALUES (4, datetime('now'));
+            ",
+            )
+        })?;
+
+        tracing::info!("Applied database migration v4");
+        Ok(())
+    }
+}
+
+/// A panel to trust once its pairing code checks out.
+#[derive(Debug)]
+pub struct NewTrustedPanel {
+    pub id: String,
+    pub display_name: String,
+    pub token_hash: String,
+}
+
+/// What became of a pairing attempt.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Redemption {
+    /// The code was spent and the panel is trusted. `replaced` is true when the
+    /// panel was already trusted and its old token stopped working.
+    Trusted { replaced: bool },
+    /// The code was wrong, expired or already used. `discarded` is true when this
+    /// attempt used up the current code's allowance and the code was thrown away.
+    Rejected { discarded: bool },
 }
 
 #[cfg(test)]
@@ -288,7 +391,7 @@ mod tests {
     #[test]
     fn test_schema_version_after_migration() {
         let db = open_test_db();
-        assert_eq!(count(&db, "SELECT MAX(version) FROM schema_version"), 3);
+        assert_eq!(count(&db, "SELECT MAX(version) FROM schema_version"), 4);
     }
 
     #[test]
@@ -386,5 +489,126 @@ mod tests {
         });
 
         assert!(result.is_err());
+    }
+
+    fn panel(id: &str, token_hash: &str) -> NewTrustedPanel {
+        NewTrustedPanel {
+            id: id.to_string(),
+            display_name: format!("Panel {id}"),
+            token_hash: token_hash.to_string(),
+        }
+    }
+
+    fn token_hash_of(db: &Database, id: &str) -> String {
+        db.with_connection(|c| {
+            c.query_row("SELECT token_hash FROM trusted_panels WHERE id = ?1", [id], |r| r.get(0))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn test_redeeming_the_current_code_trusts_the_panel() {
+        let db = open_test_db();
+        db.replace_pairing_code("code", 15).unwrap();
+
+        let result = db.redeem_pairing_code("code", &panel("p1", "t1"), 5).unwrap();
+
+        assert_eq!(result, Redemption::Trusted { replaced: false });
+        assert_eq!(token_hash_of(&db, "p1"), "t1");
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM one_time_codes WHERE used = 1"), 1);
+    }
+
+    #[test]
+    fn test_a_code_works_only_once() {
+        let db = open_test_db();
+        db.replace_pairing_code("code", 15).unwrap();
+        db.redeem_pairing_code("code", &panel("p1", "t1"), 5).unwrap();
+
+        let result = db.redeem_pairing_code("code", &panel("p2", "t2"), 5).unwrap();
+
+        assert_eq!(result, Redemption::Rejected { discarded: false });
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM trusted_panels"), 1);
+    }
+
+    #[test]
+    fn test_an_expired_code_is_rejected() {
+        let db = open_test_db();
+        db.replace_pairing_code("code", 15).unwrap();
+        db.with_connection(|c| {
+            c.execute("UPDATE one_time_codes SET expires_at = datetime('now', '-1 minute')", [])
+        })
+        .unwrap();
+
+        let result = db.redeem_pairing_code("code", &panel("p1", "t1"), 5).unwrap();
+
+        assert_eq!(result, Redemption::Rejected { discarded: false });
+        assert!(!db.has_trusted_panels().unwrap());
+    }
+
+    #[test]
+    fn test_wrong_codes_discard_the_current_code_at_the_limit() {
+        let db = open_test_db();
+        db.replace_pairing_code("code", 15).unwrap();
+
+        for _ in 0..4 {
+            let result = db.redeem_pairing_code("wrong", &panel("p1", "t1"), 5).unwrap();
+            assert_eq!(result, Redemption::Rejected { discarded: false });
+        }
+        let fifth = db.redeem_pairing_code("wrong", &panel("p1", "t1"), 5).unwrap();
+
+        assert_eq!(fifth, Redemption::Rejected { discarded: true });
+        // Even the right code no longer works once it was thrown away.
+        let late = db.redeem_pairing_code("code", &panel("p1", "t1"), 5).unwrap();
+        assert_eq!(late, Redemption::Rejected { discarded: false });
+        assert!(!db.has_trusted_panels().unwrap());
+    }
+
+    #[test]
+    fn test_a_new_code_starts_with_no_failed_attempts() {
+        let db = open_test_db();
+        db.replace_pairing_code("old", 15).unwrap();
+        for _ in 0..4 {
+            db.redeem_pairing_code("wrong", &panel("p1", "t1"), 5).unwrap();
+        }
+
+        db.replace_pairing_code("new", 15).unwrap();
+        let result = db.redeem_pairing_code("wrong", &panel("p1", "t1"), 5).unwrap();
+
+        assert_eq!(result, Redemption::Rejected { discarded: false });
+        assert_eq!(count(&db, "SELECT failed_attempts FROM one_time_codes WHERE used = 0"), 1);
+    }
+
+    #[test]
+    fn test_pairing_a_trusted_panel_again_replaces_its_token() {
+        let db = open_test_db();
+        db.replace_pairing_code("first", 15).unwrap();
+        db.redeem_pairing_code("first", &panel("p1", "old"), 5).unwrap();
+        db.with_connection(|c| c.execute("UPDATE trusted_panels SET added_at = '2026-01-01 00:00:00'", []))
+            .unwrap();
+
+        db.replace_pairing_code("second", 15).unwrap();
+        let result = db.redeem_pairing_code("second", &panel("p1", "new"), 5).unwrap();
+
+        assert_eq!(result, Redemption::Trusted { replaced: true });
+        assert_eq!(token_hash_of(&db, "p1"), "new");
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM trusted_panels"), 1);
+        let added_at: String = db
+            .with_connection(|c| c.query_row("SELECT added_at FROM trusted_panels", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(added_at, "2026-01-01 00:00:00");
+    }
+
+    #[test]
+    fn test_several_panels_can_be_trusted() {
+        let db = open_test_db();
+        db.replace_pairing_code("first", 15).unwrap();
+        db.redeem_pairing_code("first", &panel("p1", "t1"), 5).unwrap();
+        db.replace_pairing_code("second", 15).unwrap();
+
+        let result = db.redeem_pairing_code("second", &panel("p2", "t2"), 5).unwrap();
+
+        assert_eq!(result, Redemption::Trusted { replaced: false });
+        assert_eq!(token_hash_of(&db, "p1"), "t1");
+        assert_eq!(token_hash_of(&db, "p2"), "t2");
     }
 }
