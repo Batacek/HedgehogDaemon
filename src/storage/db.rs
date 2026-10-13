@@ -89,6 +89,18 @@ impl Database {
         })
     }
 
+    /// The panel a token was issued to, looked up by the token's hash.
+    pub fn find_trusted_panel_by_token_hash(&self, token_hash: &str) -> Result<Option<String>> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT id FROM trusted_panels WHERE token_hash = ?1",
+                [token_hash],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+    }
+
     /// Stores the hash of a new pairing code and discards any unused one, so at
     /// most one code works at a time. Returns when the new code expires, in UTC.
     pub fn replace_pairing_code(&self, code_hash: &str, ttl_minutes: i64) -> Result<String> {
@@ -610,5 +622,15 @@ mod tests {
         assert_eq!(result, Redemption::Trusted { replaced: false });
         assert_eq!(token_hash_of(&db, "p1"), "t1");
         assert_eq!(token_hash_of(&db, "p2"), "t2");
+    }
+
+    #[test]
+    fn test_find_trusted_panel_by_token_hash() {
+        let db = open_test_db();
+        db.replace_pairing_code("code", 15).unwrap();
+        db.redeem_pairing_code("code", &panel("p1", "t1"), 5).unwrap();
+
+        assert_eq!(db.find_trusted_panel_by_token_hash("t1").unwrap(), Some("p1".to_string()));
+        assert_eq!(db.find_trusted_panel_by_token_hash("t2").unwrap(), None);
     }
 }

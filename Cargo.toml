@@ -19,6 +19,7 @@ thiserror     = "1"
 prost         = "0.12"
 tonic         = { version = "0.11", features = ["transport"] }
 tonic-reflection = "0.11"
+tower         = { version = "0.4", default-features = false }
 
 [build-dependencies]
 tonic-build   = "0.11"

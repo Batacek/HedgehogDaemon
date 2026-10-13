@@ -1,3 +1,4 @@
+mod auth;
 mod config;
 mod error;
 mod pairing;
@@ -9,6 +10,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
+use crate::auth::AuthLayer;
 use crate::config::ConfigLoader;
 use crate::storage::db::Database;
 use std::net::{IpAddr, SocketAddr};
@@ -168,7 +170,9 @@ async fn main() {
 
     tracing::info!("Starting gRPC server on {}", grpc_addr);
 
+    // Every call passes the token check before it reaches a service.
     let server = Server::builder()
+        .layer(AuthLayer::new(db.clone()))
         .add_service(reflection_service)
         .add_service(DaemonServiceServer::new(service))
         .serve_with_shutdown(grpc_addr, shutdown_signal());
