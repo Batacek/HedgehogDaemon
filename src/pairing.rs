@@ -1,19 +1,23 @@
-//! One-time pairing codes.
+//! One-time pairing codes and the tokens they are exchanged for.
 //!
 //! A panel proves it may pair with this daemon by presenting a code the operator
 //! read off this machine. The code is short enough to type, valid for a few
-//! minutes, usable once, and only its hash is ever stored.
+//! minutes, usable once, and only its hash is ever stored. In return the panel
+//! gets a token it presents on every later call; of that too only the hash is kept.
 
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use rand::Rng;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::rngs::OsRng;
+use rand::{Rng, RngCore};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::error::Result;
-use crate::storage::db::Database;
+use crate::storage::db::{Database, NewTrustedPanel, Redemption};
 
 /// How long an issued code stays valid.
 pub const CODE_TTL_MINUTES: i64 = 15;
@@ -25,6 +29,20 @@ const CODE_LENGTH: usize = 8;
 
 /// The current code is written to this file, next to the database.
 const CODE_FILE_NAME: &str = "pairing-code";
+
+/// Wrong codes tolerated against one code before it is thrown away. With eight
+/// characters from 31 that leaves a guesser practically no chance.
+pub const MAX_FAILED_ATTEMPTS: i64 = 5;
+
+/// Longest code accepted as typed, separators and spaces included. Anything longer
+/// is not a mistyped code but a malformed request.
+const MAX_CODE_INPUT_LENGTH: usize = 64;
+
+/// Longest display name a panel may register under, in characters.
+const MAX_DISPLAY_NAME_LENGTH: usize = 100;
+
+/// Random bytes in a panel token, before encoding.
+const TOKEN_BYTES: usize = 32;
 
 /// A freshly issued code. The plaintext exists only here and in the code file.
 #[derive(Debug)]
@@ -54,7 +72,24 @@ pub fn normalize(code: &str) -> String {
 
 /// SHA-256 of the normalized code, hex encoded. This is what the database holds.
 pub fn hash_code(code: &str) -> String {
-    Sha256::digest(normalize(code).as_bytes())
+    sha256_hex(normalize(code).as_bytes())
+}
+
+/// A new panel token: 32 bytes from the operating system's CSPRNG, base64url
+/// encoded without padding, so it fits in a header as it is.
+pub fn generate_token() -> String {
+    let mut bytes = [0u8; TOKEN_BYTES];
+    OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// SHA-256 of a token, hex encoded. This is what the database holds.
+pub fn hash_token(token: &str) -> String {
+    sha256_hex(token.as_bytes())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
@@ -79,6 +114,107 @@ pub fn issue(db: &Database, file: &Path) -> Result<IssuedCode> {
         expires_at,
         file: file.to_path_buf(),
     })
+}
+
+/// A registration request that is well formed. Whether its code is right is
+/// only known once it is checked against the database.
+#[derive(Debug)]
+pub struct PanelRegistration {
+    code: String,
+    /// Canonical lower-case hyphenated form, whatever the panel sent.
+    pub panel_uuid: String,
+    pub display_name: String,
+}
+
+/// Checks the shape of a registration request. The error is meant for the panel.
+pub fn validate_registration(
+    code: &str,
+    panel_uuid: &str,
+    display_name: &str,
+) -> std::result::Result<PanelRegistration, String> {
+    if code.trim().is_empty() {
+        return Err("one_time_code is required".to_string());
+    }
+    if code.len() > MAX_CODE_INPUT_LENGTH {
+        return Err("one_time_code is too long".to_string());
+    }
+
+    let panel_uuid = match Uuid::parse_str(panel_uuid.trim()) {
+        Ok(uuid) if !uuid.is_nil() => uuid.to_string(),
+        _ => return Err("panel_uuid must be a UUID".to_string()),
+    };
+
+    let display_name = display_name.trim();
+    if display_name.is_empty() {
+        return Err("panel_display_name is required".to_string());
+    }
+    if display_name.chars().count() > MAX_DISPLAY_NAME_LENGTH {
+        return Err(format!(
+            "panel_display_name must not exceed {MAX_DISPLAY_NAME_LENGTH} characters"
+        ));
+    }
+    // It ends up in logs, where control characters could forge lines.
+    if display_name.chars().any(char::is_control) {
+        return Err("panel_display_name must not contain control characters".to_string());
+    }
+
+    Ok(PanelRegistration {
+        code: code.to_string(),
+        panel_uuid,
+        display_name: display_name.to_string(),
+    })
+}
+
+/// What came of a registration.
+#[derive(Debug)]
+pub enum Registration {
+    /// The panel is trusted and must present `token` from now on. `replaced` is
+    /// true when it was trusted before and its old token no longer works.
+    Paired { token: String, replaced: bool },
+    /// The code was wrong, expired or already used. `discarded` is true when the
+    /// current code was thrown away after too many wrong guesses.
+    Rejected { discarded: bool },
+}
+
+/// Exchanges the request's code for a token. Once the code is spent or thrown
+/// away, the code file no longer shows a working code and is removed.
+pub fn register(
+    db: &Database,
+    code_file: &Path,
+    request: &PanelRegistration,
+) -> Result<Registration> {
+    let token = generate_token();
+    let panel = NewTrustedPanel {
+        id: request.panel_uuid.clone(),
+        display_name: request.display_name.clone(),
+        token_hash: hash_token(&token),
+    };
+
+    let code_hash = hash_code(&request.code);
+    let redemption = db.redeem_pairing_code(&code_hash, &panel, MAX_FAILED_ATTEMPTS)?;
+    let registration = match redemption {
+        Redemption::Trusted { replaced } => Registration::Paired { token, replaced },
+        Redemption::Rejected { discarded } => Registration::Rejected { discarded },
+    };
+
+    if matches!(
+        registration,
+        Registration::Paired { .. } | Registration::Rejected { discarded: true }
+    ) {
+        remove_code_file(code_file);
+    }
+
+    Ok(registration)
+}
+
+/// The code is already unusable at this point, so failing to remove the file
+/// is worth a warning but not a failed registration.
+fn remove_code_file(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!("Failed to remove {}: {}", path.display(), e),
+    }
 }
 
 /// Writes the code for the operator; on Unix only the daemon's own account can read it.
@@ -224,5 +360,99 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         let _ = std::fs::remove_file(&file);
+    }
+
+    const PANEL_UUID: &str = "6F9619FF-8B86-D011-B42D-00C04FC964FF";
+
+    fn registration(code: &str) -> PanelRegistration {
+        validate_registration(code, PANEL_UUID, "Hedgehog Panel (test)").unwrap()
+    }
+
+    #[test]
+    fn tokens_are_long_random_and_header_safe() {
+        let token = generate_token();
+        assert_eq!(token.len(), 43);
+        assert!(token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+        assert_ne!(token, generate_token());
+    }
+
+    #[test]
+    fn token_hash_is_sha256_hex() {
+        assert_eq!(hash_token("token").len(), 64);
+        assert_ne!(hash_token("token"), hash_token("Token"));
+    }
+
+    #[test]
+    fn validation_canonicalizes_the_panel_uuid_and_trims_the_name() {
+        let request = validate_registration("ABCD-EFGH", PANEL_UUID, "  Panel  ").unwrap();
+        assert_eq!(request.panel_uuid, PANEL_UUID.to_lowercase());
+        assert_eq!(request.display_name, "Panel");
+    }
+
+    #[test]
+    fn validation_rejects_malformed_requests() {
+        let long_code = "A".repeat(65);
+        let long_name = "n".repeat(101);
+        let cases = [
+            ("", PANEL_UUID, "Panel"),
+            ("   ", PANEL_UUID, "Panel"),
+            (long_code.as_str(), PANEL_UUID, "Panel"),
+            ("ABCD-EFGH", "not-a-uuid", "Panel"),
+            ("ABCD-EFGH", "00000000-0000-0000-0000-000000000000", "Panel"),
+            ("ABCD-EFGH", PANEL_UUID, "   "),
+            ("ABCD-EFGH", PANEL_UUID, long_name.as_str()),
+            ("ABCD-EFGH", PANEL_UUID, "Panel
+forged log line"),
+        ];
+        for (code, uuid, name) in cases {
+            assert!(
+                validate_registration(code, uuid, name).is_err(),
+                "accepted code {code:?}, uuid {uuid:?}, name {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_at_the_limit_is_accepted() {
+        let name = "ř".repeat(MAX_DISPLAY_NAME_LENGTH);
+        assert!(validate_registration("ABCD-EFGH", PANEL_UUID, &name).is_ok());
+    }
+
+    #[test]
+    fn registering_with_the_code_stores_only_the_token_hash_and_removes_the_file() {
+        let db = memory_db();
+        let file = temp_file();
+        let issued = issue(&db, &file).unwrap();
+
+        // Typed in lower case without the dash; still the same code.
+        let result = register(&db, &file, &registration(&normalize(&issued.code).to_lowercase())).unwrap();
+
+        let Registration::Paired { token, replaced } = result else {
+            panic!("expected the panel to be paired, got {result:?}");
+        };
+        assert!(!replaced);
+        let stored: String = db
+            .with_connection(|c| c.query_row("SELECT token_hash FROM trusted_panels", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(stored, hash_token(&token));
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_wrong_code_keeps_the_file_until_the_code_is_discarded() {
+        let db = memory_db();
+        let file = temp_file();
+        issue(&db, &file).unwrap();
+
+        for _ in 1..MAX_FAILED_ATTEMPTS {
+            let result = register(&db, &file, &registration("WRNG-CODE")).unwrap();
+            assert!(matches!(result, Registration::Rejected { discarded: false }));
+            assert!(file.exists());
+        }
+        let last = register(&db, &file, &registration("WRNG-CODE")).unwrap();
+
+        assert!(matches!(last, Registration::Rejected { discarded: true }));
+        assert!(!file.exists());
+        assert!(!db.has_trusted_panels().unwrap());
     }
 }
