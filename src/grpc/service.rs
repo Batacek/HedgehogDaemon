@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use tonic::{Request, Response, Status};
 
+use crate::auth::{Access, AuthenticatedPanel};
 use crate::grpc::hedgehog::v1 as pb;
 use crate::grpc::hedgehog::v1::daemon_service_server::DaemonService;
 use crate::pairing::{self, Registration};
@@ -120,9 +121,29 @@ impl DaemonService for MyDaemonService {
 
     async fn handshake(
         &self,
-        _request: Request<pb::HandshakeRequest>,
+        request: Request<pb::HandshakeRequest>,
     ) -> Result<Response<pb::HandshakeResponse>, Status> {
-        Err(Status::unimplemented("Handshake is not implemented yet"))
+        // The auth layer puts the panel here; without it the call never got
+        // through the layer, so nothing is answered.
+        let panel = request
+            .extensions()
+            .get::<AuthenticatedPanel>()
+            .ok_or_else(|| Status::unauthenticated("no authenticated panel"))?;
+
+        // Only the panel the token belongs to counts as heard from. A panel in
+        // limited mode is someone else presenting that token.
+        if panel.access == Access::Full
+            && let Err(e) = self.db.touch_trusted_panel(&panel.panel_id)
+        {
+            tracing::warn!("Failed to record when panel {} was last seen: {}", panel.panel_id, e);
+        }
+
+        Ok(Response::new(pb::HandshakeResponse {
+            daemon_uuid: self.daemon_uuid.clone(),
+            error_code: pb::ErrorCode::ErrorNone as i32,
+            daemon_version: crate::grpc::DAEMON_VERSION.to_string(),
+            protocol_version: crate::grpc::PROTOCOL_VERSION.to_string(),
+        }))
     }
 
     async fn detailed_health(
@@ -228,5 +249,92 @@ mod tests {
             .unwrap();
         assert_eq!(failed, 0);
         let _ = std::fs::remove_file(&file);
+    }
+
+    fn handshake_as(access: Access) -> Request<pb::HandshakeRequest> {
+        let mut request = Request::new(pb::HandshakeRequest {});
+        request.extensions_mut().insert(AuthenticatedPanel {
+            panel_id: PANEL_UUID.to_string(),
+            access,
+        });
+        request
+    }
+
+    fn last_seen(service: &MyDaemonService) -> Option<String> {
+        service
+            .db
+            .with_connection(|c| {
+                c.query_row(
+                    "SELECT last_seen_at FROM trusted_panels WHERE id = ?1",
+                    [PANEL_UUID],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap()
+    }
+
+    async fn paired_service() -> (MyDaemonService, PathBuf) {
+        let (service, file) = service();
+        let issued = pairing::issue(&service.db, &file).unwrap();
+        service
+            .register_panel(request(&issued.code, PANEL_UUID))
+            .await
+            .unwrap();
+        (service, file)
+    }
+
+    #[tokio::test]
+    async fn handshake_reports_the_daemon_and_both_versions() {
+        let (service, _file) = paired_service().await;
+
+        let response = service
+            .handshake(handshake_as(Access::Full))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(response.daemon_uuid, "daemon-uuid");
+        assert_eq!(response.error_code, pb::ErrorCode::ErrorNone as i32);
+        assert_eq!(response.daemon_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(response.protocol_version, crate::grpc::PROTOCOL_VERSION);
+    }
+
+    #[tokio::test]
+    async fn handshake_with_full_access_records_when_the_panel_was_seen() {
+        let (service, _file) = paired_service().await;
+        assert_eq!(last_seen(&service), None);
+
+        service
+            .handshake(handshake_as(Access::Full))
+            .await
+            .unwrap();
+
+        assert!(last_seen(&service).is_some());
+    }
+
+    #[tokio::test]
+    async fn handshake_in_limited_mode_answers_but_records_nothing() {
+        let (service, _file) = paired_service().await;
+
+        let response = service
+            .handshake(handshake_as(Access::Limited))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(response.daemon_uuid, "daemon-uuid");
+        assert_eq!(last_seen(&service), None);
+    }
+
+    #[tokio::test]
+    async fn handshake_without_an_authenticated_panel_is_refused() {
+        let (service, _file) = service();
+
+        let status = service
+            .handshake(Request::new(pb::HandshakeRequest {}))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
     }
 }
