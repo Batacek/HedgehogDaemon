@@ -46,7 +46,6 @@ pub enum Access {
 
 /// The panel behind an authenticated call. Added to the request's extensions,
 /// so services can read it.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedPanel {
     /// The panel the token was issued to, as stored in `trusted_panels`.
