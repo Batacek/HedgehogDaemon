@@ -101,6 +101,17 @@ impl Database {
         })
     }
 
+    /// Records that a trusted panel was just heard from.
+    pub fn touch_trusted_panel(&self, panel_id: &str) -> Result<()> {
+        self.with_connection(|conn| {
+            conn.execute(
+                "UPDATE trusted_panels SET last_seen_at = datetime('now') WHERE id = ?1",
+                [panel_id],
+            )
+        })?;
+        Ok(())
+    }
+
     /// Stores the hash of a new pairing code and discards any unused one, so at
     /// most one code works at a time. Returns when the new code expires, in UTC.
     pub fn replace_pairing_code(&self, code_hash: &str, ttl_minutes: i64) -> Result<String> {
@@ -632,5 +643,23 @@ mod tests {
 
         assert_eq!(db.find_trusted_panel_by_token_hash("t1").unwrap(), Some("p1".to_string()));
         assert_eq!(db.find_trusted_panel_by_token_hash("t2").unwrap(), None);
+    }
+
+    #[test]
+    fn test_touch_trusted_panel_records_last_seen() {
+        let db = open_test_db();
+        db.replace_pairing_code("code", 15).unwrap();
+        db.redeem_pairing_code("code", &panel("p1", "t1"), 5).unwrap();
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM trusted_panels WHERE last_seen_at IS NULL"),
+            1
+        );
+
+        db.touch_trusted_panel("p1").unwrap();
+
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM trusted_panels WHERE last_seen_at IS NOT NULL"),
+            1
+        );
     }
 }
