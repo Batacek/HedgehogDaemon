@@ -18,8 +18,6 @@ use crate::grpc::service::MyDaemonService;
 use crate::grpc::hedgehog::v1::daemon_service_server::DaemonServiceServer;
 use tonic::transport::Server;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-
 /// Hedgehog Daemon — lightweight server management agent
 #[derive(Parser, Debug)]
 #[command(name = "hedgehog-daemon", version, about)]
@@ -73,7 +71,7 @@ async fn main() {
         .with_thread_ids(true)
         .init();
 
-    tracing::info!("Hedgehog Daemon v{}", VERSION);
+    tracing::info!("Hedgehog Daemon v{}", grpc::DAEMON_VERSION);
 
     // Ensure required directories exist
     if let Err(e) = ConfigLoader::ensure_directories(&config) {
