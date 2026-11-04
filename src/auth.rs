@@ -378,13 +378,19 @@ mod tests {
         use crate::grpc::hedgehog::v1::daemon_service_client::DaemonServiceClient;
         use crate::grpc::hedgehog::v1::daemon_service_server::DaemonServiceServer;
         use crate::grpc::service::MyDaemonService;
+        use crate::health::{HealthMonitor, HostHealth};
 
         let db = db_with_trusted_panel();
         let addr = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap();
-        let service = MyDaemonService::new(db.clone(), "daemon-uuid".to_string(), "unused".into());
+        let service = MyDaemonService::new(
+            db.clone(),
+            "daemon-uuid".to_string(),
+            "unused".into(),
+            HealthMonitor::fixed(HostHealth::EXAMPLE),
+        );
         tokio::spawn(
             tonic::transport::Server::builder()
                 .layer(AuthLayer::new(db))
@@ -426,8 +432,14 @@ mod tests {
         assert_eq!(unauthenticated.code(), tonic::Code::Unauthenticated);
         let limited = client.detailed_health(call(OTHER_PANEL, TOKEN)).await.unwrap_err();
         assert_eq!(limited.code(), tonic::Code::PermissionDenied);
-        // Full access reaches the service, which does not implement this call yet.
-        let full = client.detailed_health(call(PANEL, TOKEN)).await.unwrap_err();
-        assert_eq!(full.code(), tonic::Code::Unimplemented);
+        // Full access reaches the service and gets the host's figures.
+        let full = client
+            .detailed_health(call(PANEL, TOKEN))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(full.daemon_uuid, "daemon-uuid");
+        assert_eq!(full.cpu_usage_percent, HostHealth::EXAMPLE.cpu_usage_percent);
+        assert_eq!(full.running_processes, 42);
     }
 }
