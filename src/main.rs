@@ -1,6 +1,7 @@
 mod auth;
 mod config;
 mod error;
+mod health;
 mod pairing;
 mod storage;
 mod grpc;
@@ -12,8 +13,10 @@ use tracing_subscriber::EnvFilter;
 
 use crate::auth::AuthLayer;
 use crate::config::ConfigLoader;
+use crate::health::HealthMonitor;
 use crate::storage::db::Database;
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 use crate::grpc::service::MyDaemonService;
 use crate::grpc::hedgehog::v1::daemon_service_server::DaemonServiceServer;
 use tonic::transport::Server;
@@ -144,7 +147,21 @@ async fn main() {
         }
     }
 
-    let service = MyDaemonService::new(db.clone(), daemon_uuid, code_file);
+    // Started before the server takes calls, so the first DetailedHealth already
+    // has a CPU reading measured over a real interval.
+    let health = match HealthMonitor::start(Duration::from_secs(
+        config.metrics.collection_interval_seconds,
+    ))
+    .await
+    {
+        Ok(health) => health,
+        Err(e) => {
+            tracing::error!("Failed to start host health sampling: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let service = MyDaemonService::new(db.clone(), daemon_uuid, code_file, health);
 
     // Validated at load time, so this only fails if the config was swapped underneath us.
     let grpc_ip: IpAddr = match config.server.grpc_address.parse() {
