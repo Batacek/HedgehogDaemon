@@ -338,7 +338,11 @@ mod tests {
         );
         let bearer = format!("Bearer {TOKEN}");
         assert_eq!(
-            code(authorize(&db, path, &headers(Some(&bearer), Some(OTHER_PANEL)))),
+            code(authorize(
+                &db,
+                path,
+                &headers(Some(&bearer), Some(OTHER_PANEL))
+            )),
             tonic::Code::PermissionDenied
         );
     }
@@ -430,7 +434,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(unauthenticated.code(), tonic::Code::Unauthenticated);
-        let limited = client.detailed_health(call(OTHER_PANEL, TOKEN)).await.unwrap_err();
+        let limited = client
+            .detailed_health(call(OTHER_PANEL, TOKEN))
+            .await
+            .unwrap_err();
         assert_eq!(limited.code(), tonic::Code::PermissionDenied);
         // Full access reaches the service and gets the host's figures.
         let full = client
@@ -439,7 +446,10 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(full.daemon_uuid, "daemon-uuid");
-        assert_eq!(full.cpu_usage_percent, HostHealth::EXAMPLE.cpu_usage_percent);
+        assert_eq!(
+            full.cpu_usage_percent,
+            HostHealth::EXAMPLE.cpu_usage_percent
+        );
         assert_eq!(full.running_processes, 42);
     }
 }

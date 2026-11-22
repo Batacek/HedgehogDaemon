@@ -78,11 +78,7 @@ impl HostHealth {
 }
 
 /// Publishes a fresh reading every `interval` until nobody is left to read it.
-async fn refresh_every(
-    interval: Duration,
-    mut system: System,
-    publish: watch::Sender<HostHealth>,
-) {
+async fn refresh_every(interval: Duration, mut system: System, publish: watch::Sender<HostHealth>) {
     let mut ticks = tokio::time::interval_at(Instant::now() + interval, interval);
     // A slow refresh pushes the next one back instead of bunching them up afterwards.
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);

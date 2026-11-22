@@ -1,10 +1,12 @@
 mod auth;
 mod config;
+#[cfg(test)]
+mod e2e;
 mod error;
+mod grpc;
 mod health;
 mod pairing;
 mod storage;
-mod grpc;
 
 use std::path::PathBuf;
 
@@ -13,12 +15,12 @@ use tracing_subscriber::EnvFilter;
 
 use crate::auth::AuthLayer;
 use crate::config::ConfigLoader;
+use crate::grpc::hedgehog::v1::daemon_service_server::DaemonServiceServer;
+use crate::grpc::service::MyDaemonService;
 use crate::health::HealthMonitor;
 use crate::storage::db::Database;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
-use crate::grpc::service::MyDaemonService;
-use crate::grpc::hedgehog::v1::daemon_service_server::DaemonServiceServer;
 use tonic::transport::Server;
 
 /// Hedgehog Daemon — lightweight server management agent
@@ -176,7 +178,6 @@ async fn main() {
         }
     };
     let grpc_addr = SocketAddr::new(grpc_ip, config.server.grpc_port);
-
 
     let reflection_service = tonic_reflection::server::Builder::configure()
         .register_encoded_file_descriptor_set(crate::grpc::FILE_DESCRIPTOR_SET)
