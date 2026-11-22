@@ -164,6 +164,12 @@ impl ConfigLoader {
             )));
         }
 
+        if config.metrics.collection_interval_seconds == 0 {
+            return Err(DaemonError::Config(
+                "metrics.collection_interval_seconds must be greater than 0".to_string(),
+            ));
+        }
+
         let valid_levels = ["trace", "debug", "info", "warn", "error"];
         if !valid_levels.contains(&config.daemon.log_level.as_str()) {
             return Err(DaemonError::Config(format!(
@@ -252,6 +258,13 @@ mod tests {
     fn test_grpc_port_zero_fails() {
         let mut cfg = valid_config();
         cfg.server.grpc_port = 0;
+        assert!(ConfigLoader::validate(&cfg).is_err());
+    }
+
+    #[test]
+    fn test_zero_metrics_interval_fails() {
+        let mut cfg = valid_config();
+        cfg.metrics.collection_interval_seconds = 0;
         assert!(ConfigLoader::validate(&cfg).is_err());
     }
 

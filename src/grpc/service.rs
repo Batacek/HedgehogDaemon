@@ -6,6 +6,7 @@ use tonic::{Request, Response, Status};
 use crate::auth::{Access, AuthenticatedPanel};
 use crate::grpc::hedgehog::v1 as pb;
 use crate::grpc::hedgehog::v1::daemon_service_server::DaemonService;
+use crate::health::HealthMonitor;
 use crate::pairing::{self, Registration};
 use crate::storage::db::Database;
 
@@ -21,21 +22,39 @@ pub struct MyDaemonService {
     /// Where the current pairing code is shown to the operator; removed once
     /// that code no longer works.
     code_file: PathBuf,
+    /// The host's latest CPU, memory and process figures.
+    health: HealthMonitor,
 }
 
 impl MyDaemonService {
-    pub fn new(db: Database, daemon_uuid: String, code_file: PathBuf) -> Self {
+    pub fn new(
+        db: Database,
+        daemon_uuid: String,
+        code_file: PathBuf,
+        health: HealthMonitor,
+    ) -> Self {
         Self {
             started_at: Instant::now(),
             db,
             daemon_uuid,
             code_file,
+            health,
         }
     }
 
     /// Seconds elapsed since the daemon started.
     fn uptime_seconds(&self) -> i64 {
         self.started_at.elapsed().as_secs() as i64
+    }
+
+    /// What `PublicHealthCheck` answers, also carried inside `DetailedHealth`.
+    fn public_health(&self) -> pb::PublicHealthCheckResponse {
+        pb::PublicHealthCheckResponse {
+            status: pb::Status::Ok as i32,
+            error_code: pb::ErrorCode::ErrorNone as i32,
+            uptime: self.uptime_seconds(),
+            protocol_version: crate::grpc::PROTOCOL_VERSION.to_string(),
+        }
     }
 }
 
@@ -45,13 +64,7 @@ impl DaemonService for MyDaemonService {
         &self,
         _request: Request<pb::PublicHealthCheckRequest>,
     ) -> Result<Response<pb::PublicHealthCheckResponse>, Status> {
-        let response = pb::PublicHealthCheckResponse {
-            status: pb::Status::Ok as i32,
-            error_code: pb::ErrorCode::ErrorNone as i32,
-            uptime: self.uptime_seconds(),
-            protocol_version: crate::grpc::PROTOCOL_VERSION.to_string(),
-        };
-        Ok(Response::new(response))
+        Ok(Response::new(self.public_health()))
     }
 
     async fn register_panel(
@@ -135,7 +148,11 @@ impl DaemonService for MyDaemonService {
         if panel.access == Access::Full
             && let Err(e) = self.db.touch_trusted_panel(&panel.panel_id)
         {
-            tracing::warn!("Failed to record when panel {} was last seen: {}", panel.panel_id, e);
+            tracing::warn!(
+                "Failed to record when panel {} was last seen: {}",
+                panel.panel_id,
+                e
+            );
         }
 
         Ok(Response::new(pb::HandshakeResponse {
@@ -148,9 +165,31 @@ impl DaemonService for MyDaemonService {
 
     async fn detailed_health(
         &self,
-        _request: Request<pb::DetailedHealthRequest>,
+        request: Request<pb::DetailedHealthRequest>,
     ) -> Result<Response<pb::DetailedHealthResponse>, Status> {
-        Err(Status::unimplemented("DetailedHealth is not implemented yet"))
+        // The auth layer already turns away everything but full access. Checking
+        // again keeps the figures from being served if this service is ever
+        // mounted without it: limited mode must not be able to watch the machine.
+        match request.extensions().get::<AuthenticatedPanel>() {
+            None => return Err(Status::unauthenticated("no authenticated panel")),
+            Some(panel) if panel.access != Access::Full => {
+                return Err(Status::permission_denied(
+                    "DetailedHealth needs full access; pair again to regain it",
+                ));
+            }
+            Some(_) => {}
+        }
+
+        let host = self.health.latest();
+        Ok(Response::new(pb::DetailedHealthResponse {
+            cpu_usage_percent: host.cpu_usage_percent,
+            // The wire has signed integers only; saturate rather than wrap negative.
+            ram_used_bytes: i64::try_from(host.ram_used_bytes).unwrap_or(i64::MAX),
+            ram_total_bytes: i64::try_from(host.ram_total_bytes).unwrap_or(i64::MAX),
+            running_processes: i32::try_from(host.processes).unwrap_or(i32::MAX),
+            daemon_uuid: self.daemon_uuid.clone(),
+            public_health_check: Some(self.public_health()),
+        }))
     }
 
     async fn start_server(
@@ -171,7 +210,9 @@ impl DaemonService for MyDaemonService {
         &self,
         _request: Request<pb::GetServerStatusRequest>,
     ) -> Result<Response<pb::GetServerStatusResponse>, Status> {
-        Err(Status::unimplemented("GetServerStatus is not implemented yet"))
+        Err(Status::unimplemented(
+            "GetServerStatus is not implemented yet",
+        ))
     }
 }
 
@@ -180,13 +221,24 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    use crate::health::HostHealth;
+
     const PANEL_UUID: &str = "6f9619ff-8b86-d011-b42d-00c04fc964ff";
 
-    fn service() -> (MyDaemonService, PathBuf) {
+    fn service_reporting(host: HostHealth) -> (MyDaemonService, PathBuf) {
         let db = Database::open(Path::new(":memory:")).unwrap();
         let file = std::env::temp_dir().join(format!("hedgehog-service-{}", uuid::Uuid::new_v4()));
-        let service = MyDaemonService::new(db, "daemon-uuid".to_string(), file.clone());
+        let service = MyDaemonService::new(
+            db,
+            "daemon-uuid".to_string(),
+            file.clone(),
+            HealthMonitor::fixed(host),
+        );
         (service, file)
+    }
+
+    fn service() -> (MyDaemonService, PathBuf) {
+        service_reporting(HostHealth::EXAMPLE)
     }
 
     fn request(code: &str, panel_uuid: &str) -> Request<pb::RegisterPanelRequest> {
@@ -225,7 +277,10 @@ mod tests {
             .unwrap()
             .into_inner();
 
-        assert_eq!(response.error_code, pb::ErrorCode::ErrorInvalidOneTimeCode as i32);
+        assert_eq!(
+            response.error_code,
+            pb::ErrorCode::ErrorInvalidOneTimeCode as i32
+        );
         assert!(response.token.is_empty());
         assert!(response.daemon_uuid.is_empty());
         let _ = std::fs::remove_file(&file);
@@ -245,7 +300,11 @@ mod tests {
         // A malformed request is not a guess and leaves the code's allowance alone.
         let failed: i64 = service
             .db
-            .with_connection(|c| c.query_row("SELECT failed_attempts FROM one_time_codes", [], |r| r.get(0)))
+            .with_connection(|c| {
+                c.query_row("SELECT failed_attempts FROM one_time_codes", [], |r| {
+                    r.get(0)
+                })
+            })
             .unwrap();
         assert_eq!(failed, 0);
         let _ = std::fs::remove_file(&file);
@@ -304,10 +363,7 @@ mod tests {
         let (service, _file) = paired_service().await;
         assert_eq!(last_seen(&service), None);
 
-        service
-            .handshake(handshake_as(Access::Full))
-            .await
-            .unwrap();
+        service.handshake(handshake_as(Access::Full)).await.unwrap();
 
         assert!(last_seen(&service).is_some());
     }
@@ -332,6 +388,93 @@ mod tests {
 
         let status = service
             .handshake(Request::new(pb::HandshakeRequest {}))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+    }
+
+    fn detailed_health_as(access: Access) -> Request<pb::DetailedHealthRequest> {
+        let mut request = Request::new(pb::DetailedHealthRequest {});
+        request.extensions_mut().insert(AuthenticatedPanel {
+            panel_id: PANEL_UUID.to_string(),
+            access,
+        });
+        request
+    }
+
+    #[tokio::test]
+    async fn detailed_health_reports_the_host_figures() {
+        let (service, _file) = service();
+
+        let response = service
+            .detailed_health(detailed_health_as(Access::Full))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(response.cpu_usage_percent, 12.5);
+        assert_eq!(response.ram_used_bytes, 3 * 1024 * 1024 * 1024);
+        assert_eq!(response.ram_total_bytes, 8 * 1024 * 1024 * 1024);
+        assert_eq!(response.running_processes, 42);
+    }
+
+    #[tokio::test]
+    async fn detailed_health_carries_the_daemon_uuid_and_the_public_health() {
+        let (service, _file) = service();
+
+        let response = service
+            .detailed_health(detailed_health_as(Access::Full))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(response.daemon_uuid, "daemon-uuid");
+        let public = response.public_health_check.expect("nested public health");
+        assert_eq!(public.status, pb::Status::Ok as i32);
+        assert_eq!(public.error_code, pb::ErrorCode::ErrorNone as i32);
+        assert_eq!(public.protocol_version, crate::grpc::PROTOCOL_VERSION);
+        assert!(public.uptime >= 0);
+    }
+
+    #[tokio::test]
+    async fn detailed_health_saturates_figures_the_wire_cannot_hold() {
+        let (service, _file) = service_reporting(HostHealth {
+            ram_used_bytes: u64::MAX,
+            ram_total_bytes: u64::MAX,
+            processes: usize::MAX,
+            ..HostHealth::EXAMPLE
+        });
+
+        let response = service
+            .detailed_health(detailed_health_as(Access::Full))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(response.ram_used_bytes, i64::MAX);
+        assert_eq!(response.ram_total_bytes, i64::MAX);
+        assert_eq!(response.running_processes, i32::MAX);
+    }
+
+    #[tokio::test]
+    async fn detailed_health_in_limited_mode_is_refused() {
+        let (service, _file) = service();
+
+        let status = service
+            .detailed_health(detailed_health_as(Access::Limited))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn detailed_health_without_an_authenticated_panel_is_refused() {
+        let (service, _file) = service();
+
+        let status = service
+            .detailed_health(Request::new(pb::DetailedHealthRequest {}))
             .await
             .unwrap_err();
 

@@ -59,7 +59,11 @@ pub fn generate_code() -> String {
     let chars: String = (0..CODE_LENGTH)
         .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
         .collect();
-    format!("{}-{}", &chars[..CODE_LENGTH / 2], &chars[CODE_LENGTH / 2..])
+    format!(
+        "{}-{}",
+        &chars[..CODE_LENGTH / 2],
+        &chars[CODE_LENGTH / 2..]
+    )
 }
 
 /// Reduces a code as typed to its canonical form: upper case, separators dropped.
@@ -372,7 +376,11 @@ mod tests {
     fn tokens_are_long_random_and_header_safe() {
         let token = generate_token();
         assert_eq!(token.len(), 43);
-        assert!(token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+        assert!(
+            token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        );
         assert_ne!(token, generate_token());
     }
 
@@ -401,8 +409,12 @@ mod tests {
             ("ABCD-EFGH", "00000000-0000-0000-0000-000000000000", "Panel"),
             ("ABCD-EFGH", PANEL_UUID, "   "),
             ("ABCD-EFGH", PANEL_UUID, long_name.as_str()),
-            ("ABCD-EFGH", PANEL_UUID, "Panel
-forged log line"),
+            (
+                "ABCD-EFGH",
+                PANEL_UUID,
+                "Panel
+forged log line",
+            ),
         ];
         for (code, uuid, name) in cases {
             assert!(
@@ -425,14 +437,21 @@ forged log line"),
         let issued = issue(&db, &file).unwrap();
 
         // Typed in lower case without the dash; still the same code.
-        let result = register(&db, &file, &registration(&normalize(&issued.code).to_lowercase())).unwrap();
+        let result = register(
+            &db,
+            &file,
+            &registration(&normalize(&issued.code).to_lowercase()),
+        )
+        .unwrap();
 
         let Registration::Paired { token, replaced } = result else {
             panic!("expected the panel to be paired, got {result:?}");
         };
         assert!(!replaced);
         let stored: String = db
-            .with_connection(|c| c.query_row("SELECT token_hash FROM trusted_panels", [], |r| r.get(0)))
+            .with_connection(|c| {
+                c.query_row("SELECT token_hash FROM trusted_panels", [], |r| r.get(0))
+            })
             .unwrap();
         assert_eq!(stored, hash_token(&token));
         assert!(!file.exists());
@@ -446,7 +465,10 @@ forged log line"),
 
         for _ in 1..MAX_FAILED_ATTEMPTS {
             let result = register(&db, &file, &registration("WRNG-CODE")).unwrap();
-            assert!(matches!(result, Registration::Rejected { discarded: false }));
+            assert!(matches!(
+                result,
+                Registration::Rejected { discarded: false }
+            ));
             assert!(file.exists());
         }
         let last = register(&db, &file, &registration("WRNG-CODE")).unwrap();
