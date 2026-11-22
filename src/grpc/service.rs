@@ -148,7 +148,11 @@ impl DaemonService for MyDaemonService {
         if panel.access == Access::Full
             && let Err(e) = self.db.touch_trusted_panel(&panel.panel_id)
         {
-            tracing::warn!("Failed to record when panel {} was last seen: {}", panel.panel_id, e);
+            tracing::warn!(
+                "Failed to record when panel {} was last seen: {}",
+                panel.panel_id,
+                e
+            );
         }
 
         Ok(Response::new(pb::HandshakeResponse {
@@ -206,7 +210,9 @@ impl DaemonService for MyDaemonService {
         &self,
         _request: Request<pb::GetServerStatusRequest>,
     ) -> Result<Response<pb::GetServerStatusResponse>, Status> {
-        Err(Status::unimplemented("GetServerStatus is not implemented yet"))
+        Err(Status::unimplemented(
+            "GetServerStatus is not implemented yet",
+        ))
     }
 }
 
@@ -271,7 +277,10 @@ mod tests {
             .unwrap()
             .into_inner();
 
-        assert_eq!(response.error_code, pb::ErrorCode::ErrorInvalidOneTimeCode as i32);
+        assert_eq!(
+            response.error_code,
+            pb::ErrorCode::ErrorInvalidOneTimeCode as i32
+        );
         assert!(response.token.is_empty());
         assert!(response.daemon_uuid.is_empty());
         let _ = std::fs::remove_file(&file);
@@ -291,7 +300,11 @@ mod tests {
         // A malformed request is not a guess and leaves the code's allowance alone.
         let failed: i64 = service
             .db
-            .with_connection(|c| c.query_row("SELECT failed_attempts FROM one_time_codes", [], |r| r.get(0)))
+            .with_connection(|c| {
+                c.query_row("SELECT failed_attempts FROM one_time_codes", [], |r| {
+                    r.get(0)
+                })
+            })
             .unwrap();
         assert_eq!(failed, 0);
         let _ = std::fs::remove_file(&file);
@@ -350,10 +363,7 @@ mod tests {
         let (service, _file) = paired_service().await;
         assert_eq!(last_seen(&service), None);
 
-        service
-            .handshake(handshake_as(Access::Full))
-            .await
-            .unwrap();
+        service.handshake(handshake_as(Access::Full)).await.unwrap();
 
         assert!(last_seen(&service).is_some());
     }
