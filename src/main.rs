@@ -1,5 +1,7 @@
 mod auth;
 mod config;
+#[cfg(test)]
+mod e2e;
 mod error;
 mod grpc;
 mod health;
