@@ -35,6 +35,20 @@ impl Database {
         Ok(db)
     }
 
+    /// An empty database that lives in memory and disappears with its last handle,
+    /// migrated like a real one. For tests that need a whole daemon, not a file.
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.run_migrations()?;
+        Ok(db)
+    }
+
     /// Runs `f` against the connection while holding the lock.
     ///
     /// A poisoned mutex means another thread panicked mid-statement, so the
@@ -392,13 +406,7 @@ mod tests {
     use super::*;
 
     fn open_test_db() -> Database {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-        let db = Database {
-            conn: Arc::new(Mutex::new(conn)),
-        };
-        db.run_migrations().unwrap();
-        db
+        Database::open_in_memory().unwrap()
     }
 
     fn count(db: &Database, sql: &str) -> i64 {
