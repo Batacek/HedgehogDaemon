@@ -479,9 +479,15 @@ mod tests {
         db.replace_pairing_code("first", 15).unwrap();
         db.replace_pairing_code("second", 15).unwrap();
 
-        assert_eq!(count(&db, "SELECT COUNT(*) FROM one_time_codes WHERE used = 0"), 1);
         assert_eq!(
-            count(&db, "SELECT COUNT(*) FROM one_time_codes WHERE code_hash = 'second'"),
+            count(&db, "SELECT COUNT(*) FROM one_time_codes WHERE used = 0"),
+            1
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM one_time_codes WHERE code_hash = 'second'"
+            ),
             1
         );
     }
@@ -524,7 +530,11 @@ mod tests {
 
     fn token_hash_of(db: &Database, id: &str) -> String {
         db.with_connection(|c| {
-            c.query_row("SELECT token_hash FROM trusted_panels WHERE id = ?1", [id], |r| r.get(0))
+            c.query_row(
+                "SELECT token_hash FROM trusted_panels WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
         })
         .unwrap()
     }
@@ -534,20 +544,28 @@ mod tests {
         let db = open_test_db();
         db.replace_pairing_code("code", 15).unwrap();
 
-        let result = db.redeem_pairing_code("code", &panel("p1", "t1"), 5).unwrap();
+        let result = db
+            .redeem_pairing_code("code", &panel("p1", "t1"), 5)
+            .unwrap();
 
         assert_eq!(result, Redemption::Trusted { replaced: false });
         assert_eq!(token_hash_of(&db, "p1"), "t1");
-        assert_eq!(count(&db, "SELECT COUNT(*) FROM one_time_codes WHERE used = 1"), 1);
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM one_time_codes WHERE used = 1"),
+            1
+        );
     }
 
     #[test]
     fn test_a_code_works_only_once() {
         let db = open_test_db();
         db.replace_pairing_code("code", 15).unwrap();
-        db.redeem_pairing_code("code", &panel("p1", "t1"), 5).unwrap();
+        db.redeem_pairing_code("code", &panel("p1", "t1"), 5)
+            .unwrap();
 
-        let result = db.redeem_pairing_code("code", &panel("p2", "t2"), 5).unwrap();
+        let result = db
+            .redeem_pairing_code("code", &panel("p2", "t2"), 5)
+            .unwrap();
 
         assert_eq!(result, Redemption::Rejected { discarded: false });
         assert_eq!(count(&db, "SELECT COUNT(*) FROM trusted_panels"), 1);
@@ -558,11 +576,16 @@ mod tests {
         let db = open_test_db();
         db.replace_pairing_code("code", 15).unwrap();
         db.with_connection(|c| {
-            c.execute("UPDATE one_time_codes SET expires_at = datetime('now', '-1 minute')", [])
+            c.execute(
+                "UPDATE one_time_codes SET expires_at = datetime('now', '-1 minute')",
+                [],
+            )
         })
         .unwrap();
 
-        let result = db.redeem_pairing_code("code", &panel("p1", "t1"), 5).unwrap();
+        let result = db
+            .redeem_pairing_code("code", &panel("p1", "t1"), 5)
+            .unwrap();
 
         assert_eq!(result, Redemption::Rejected { discarded: false });
         assert!(!db.has_trusted_panels().unwrap());
@@ -574,14 +597,20 @@ mod tests {
         db.replace_pairing_code("code", 15).unwrap();
 
         for _ in 0..4 {
-            let result = db.redeem_pairing_code("wrong", &panel("p1", "t1"), 5).unwrap();
+            let result = db
+                .redeem_pairing_code("wrong", &panel("p1", "t1"), 5)
+                .unwrap();
             assert_eq!(result, Redemption::Rejected { discarded: false });
         }
-        let fifth = db.redeem_pairing_code("wrong", &panel("p1", "t1"), 5).unwrap();
+        let fifth = db
+            .redeem_pairing_code("wrong", &panel("p1", "t1"), 5)
+            .unwrap();
 
         assert_eq!(fifth, Redemption::Rejected { discarded: true });
         // Even the right code no longer works once it was thrown away.
-        let late = db.redeem_pairing_code("code", &panel("p1", "t1"), 5).unwrap();
+        let late = db
+            .redeem_pairing_code("code", &panel("p1", "t1"), 5)
+            .unwrap();
         assert_eq!(late, Redemption::Rejected { discarded: false });
         assert!(!db.has_trusted_panels().unwrap());
     }
@@ -591,32 +620,51 @@ mod tests {
         let db = open_test_db();
         db.replace_pairing_code("old", 15).unwrap();
         for _ in 0..4 {
-            db.redeem_pairing_code("wrong", &panel("p1", "t1"), 5).unwrap();
+            db.redeem_pairing_code("wrong", &panel("p1", "t1"), 5)
+                .unwrap();
         }
 
         db.replace_pairing_code("new", 15).unwrap();
-        let result = db.redeem_pairing_code("wrong", &panel("p1", "t1"), 5).unwrap();
+        let result = db
+            .redeem_pairing_code("wrong", &panel("p1", "t1"), 5)
+            .unwrap();
 
         assert_eq!(result, Redemption::Rejected { discarded: false });
-        assert_eq!(count(&db, "SELECT failed_attempts FROM one_time_codes WHERE used = 0"), 1);
+        assert_eq!(
+            count(
+                &db,
+                "SELECT failed_attempts FROM one_time_codes WHERE used = 0"
+            ),
+            1
+        );
     }
 
     #[test]
     fn test_pairing_a_trusted_panel_again_replaces_its_token() {
         let db = open_test_db();
         db.replace_pairing_code("first", 15).unwrap();
-        db.redeem_pairing_code("first", &panel("p1", "old"), 5).unwrap();
-        db.with_connection(|c| c.execute("UPDATE trusted_panels SET added_at = '2026-01-01 00:00:00'", []))
+        db.redeem_pairing_code("first", &panel("p1", "old"), 5)
             .unwrap();
+        db.with_connection(|c| {
+            c.execute(
+                "UPDATE trusted_panels SET added_at = '2026-01-01 00:00:00'",
+                [],
+            )
+        })
+        .unwrap();
 
         db.replace_pairing_code("second", 15).unwrap();
-        let result = db.redeem_pairing_code("second", &panel("p1", "new"), 5).unwrap();
+        let result = db
+            .redeem_pairing_code("second", &panel("p1", "new"), 5)
+            .unwrap();
 
         assert_eq!(result, Redemption::Trusted { replaced: true });
         assert_eq!(token_hash_of(&db, "p1"), "new");
         assert_eq!(count(&db, "SELECT COUNT(*) FROM trusted_panels"), 1);
         let added_at: String = db
-            .with_connection(|c| c.query_row("SELECT added_at FROM trusted_panels", [], |r| r.get(0)))
+            .with_connection(|c| {
+                c.query_row("SELECT added_at FROM trusted_panels", [], |r| r.get(0))
+            })
             .unwrap();
         assert_eq!(added_at, "2026-01-01 00:00:00");
     }
@@ -625,10 +673,13 @@ mod tests {
     fn test_several_panels_can_be_trusted() {
         let db = open_test_db();
         db.replace_pairing_code("first", 15).unwrap();
-        db.redeem_pairing_code("first", &panel("p1", "t1"), 5).unwrap();
+        db.redeem_pairing_code("first", &panel("p1", "t1"), 5)
+            .unwrap();
         db.replace_pairing_code("second", 15).unwrap();
 
-        let result = db.redeem_pairing_code("second", &panel("p2", "t2"), 5).unwrap();
+        let result = db
+            .redeem_pairing_code("second", &panel("p2", "t2"), 5)
+            .unwrap();
 
         assert_eq!(result, Redemption::Trusted { replaced: false });
         assert_eq!(token_hash_of(&db, "p1"), "t1");
@@ -639,9 +690,13 @@ mod tests {
     fn test_find_trusted_panel_by_token_hash() {
         let db = open_test_db();
         db.replace_pairing_code("code", 15).unwrap();
-        db.redeem_pairing_code("code", &panel("p1", "t1"), 5).unwrap();
+        db.redeem_pairing_code("code", &panel("p1", "t1"), 5)
+            .unwrap();
 
-        assert_eq!(db.find_trusted_panel_by_token_hash("t1").unwrap(), Some("p1".to_string()));
+        assert_eq!(
+            db.find_trusted_panel_by_token_hash("t1").unwrap(),
+            Some("p1".to_string())
+        );
         assert_eq!(db.find_trusted_panel_by_token_hash("t2").unwrap(), None);
     }
 
@@ -649,16 +704,23 @@ mod tests {
     fn test_touch_trusted_panel_records_last_seen() {
         let db = open_test_db();
         db.replace_pairing_code("code", 15).unwrap();
-        db.redeem_pairing_code("code", &panel("p1", "t1"), 5).unwrap();
+        db.redeem_pairing_code("code", &panel("p1", "t1"), 5)
+            .unwrap();
         assert_eq!(
-            count(&db, "SELECT COUNT(*) FROM trusted_panels WHERE last_seen_at IS NULL"),
+            count(
+                &db,
+                "SELECT COUNT(*) FROM trusted_panels WHERE last_seen_at IS NULL"
+            ),
             1
         );
 
         db.touch_trusted_panel("p1").unwrap();
 
         assert_eq!(
-            count(&db, "SELECT COUNT(*) FROM trusted_panels WHERE last_seen_at IS NOT NULL"),
+            count(
+                &db,
+                "SELECT COUNT(*) FROM trusted_panels WHERE last_seen_at IS NOT NULL"
+            ),
             1
         );
     }
