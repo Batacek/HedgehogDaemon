@@ -6,9 +6,9 @@
 //! gets a token it presents on every later call; of that too only the hash is kept.
 //!
 //! With TLS on, the code shown to the operator has a third part, such as `K7QM-3XRA-5FQ2`,
-//! derived from the daemon's key (see [`crate::tls::key_check`]). The panel checks it against
-//! the key it sees before sending the code, and sends only the first two parts. The daemon
-//! accepts the full code as well and then checks the third part itself.
+//! that binds the first two parts to the daemon's key (see [`crate::tls::key_check`]). The
+//! panel checks it against the key it sees before sending the code, and sends only the first
+//! two parts. The daemon accepts the full code as well and then checks the third part itself.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -113,13 +113,14 @@ pub fn code_file_path(sqlite_path: &str) -> PathBuf {
         .join(CODE_FILE_NAME)
 }
 
-/// Issues a new code, replacing any unused one, and writes it to `file`. With `key_check`,
-/// the code shown and written carries it as a third part; only the first two are stored.
-pub fn issue(db: &Database, file: &Path, key_check: Option<&str>) -> Result<IssuedCode> {
+/// Issues a new code, replacing any unused one, and writes it to `file`. With the TLS key's
+/// SHA-256 in `tls_key`, the code shown and written carries the key check as a third part;
+/// only the first two parts are stored.
+pub fn issue(db: &Database, file: &Path, tls_key: Option<&[u8; 32]>) -> Result<IssuedCode> {
     let secret = generate_code();
     let expires_at = db.replace_pairing_code(&hash_code(&secret), CODE_TTL_MINUTES)?;
-    let code = match key_check {
-        Some(check) => format!("{secret}-{check}"),
+    let code = match tls_key {
+        Some(key) => format!("{secret}-{}", crate::tls::key_check(&secret, key)),
         None => secret,
     };
     write_code_file(file, &code, &expires_at)?;
@@ -142,13 +143,13 @@ pub struct PanelRegistration {
 
 /// Checks the shape of a registration request. The error is meant for the panel.
 ///
-/// `key_check` is this daemon's key check when TLS is on. A code sent with its third part
-/// must carry exactly that check; a panel normally sends the code without it.
+/// `tls_key` is the SHA-256 of this daemon's TLS key when TLS is on. A code sent with its
+/// third part must carry the check for that key; a panel normally sends the code without it.
 pub fn validate_registration(
     code: &str,
     panel_uuid: &str,
     display_name: &str,
-    key_check: Option<&str>,
+    tls_key: Option<&[u8; 32]>,
 ) -> std::result::Result<PanelRegistration, String> {
     if code.trim().is_empty() {
         return Err("one_time_code is required".to_string());
@@ -160,8 +161,8 @@ pub fn validate_registration(
     let normalized = normalize(code);
     let code = if normalized.len() == CODE_LENGTH + crate::tls::KEY_CHECK_LENGTH {
         let (secret, check) = normalized.split_at(CODE_LENGTH);
-        match key_check {
-            Some(expected) if check == expected => secret.to_string(),
+        match tls_key {
+            Some(key) if check == crate::tls::key_check(secret, key) => secret.to_string(),
             Some(_) => {
                 return Err(
                     "the third part of one_time_code does not match this daemon's key".to_string(),
@@ -404,23 +405,26 @@ mod tests {
         validate_registration(code, PANEL_UUID, "Hedgehog Panel (test)", None).unwrap()
     }
 
+    /// A stand-in for the SHA-256 of a TLS key; `ABCD-EFGH` has the check `MB55` for it.
+    const TLS_KEY: [u8; 32] = [0xAB; 32];
+
     #[test]
     fn a_code_with_a_key_check_shows_three_parts_but_stores_two() {
         let db = memory_db();
         let file = temp_file();
 
-        let issued = issue(&db, &file, Some("5FQ2")).unwrap();
+        let issued = issue(&db, &file, Some(&TLS_KEY)).unwrap();
 
         let parts: Vec<&str> = issued.code.split('-').collect();
         assert_eq!(parts.len(), 3);
-        assert_eq!(parts[2], "5FQ2");
+        let secret = format!("{}-{}", parts[0], parts[1]);
+        assert_eq!(parts[2], crate::tls::key_check(&secret, &TLS_KEY));
         assert!(
             std::fs::read_to_string(&file)
                 .unwrap()
                 .starts_with(&issued.code)
         );
-        let secret = format!("{}-{}", parts[0], parts[1]);
-        let request = validate_registration(&secret, PANEL_UUID, "Panel", Some("5FQ2")).unwrap();
+        let request = validate_registration(&secret, PANEL_UUID, "Panel", Some(&TLS_KEY)).unwrap();
         assert!(matches!(
             register(&db, &file, &request).unwrap(),
             Registration::Paired { .. }
@@ -430,20 +434,29 @@ mod tests {
     #[test]
     fn a_full_code_with_the_right_check_is_reduced_to_its_secret() {
         let request =
-            validate_registration("abcd efgh-5fq2", PANEL_UUID, "Panel", Some("5FQ2")).unwrap();
+            validate_registration("abcd efgh-mb55", PANEL_UUID, "Panel", Some(&TLS_KEY)).unwrap();
         assert_eq!(request.code, "ABCDEFGH");
     }
 
     #[test]
     fn a_full_code_with_another_check_is_refused() {
         assert!(
-            validate_registration("ABCD-EFGH-WXYZ", PANEL_UUID, "Panel", Some("5FQ2")).is_err()
+            validate_registration("ABCD-EFGH-WXYZ", PANEL_UUID, "Panel", Some(&TLS_KEY)).is_err()
         );
     }
 
     #[test]
+    fn the_check_of_another_secret_is_refused() {
+        // Right for this key, but with another secret: the check is bound to both.
+        let check = crate::tls::key_check("WXYZ-WXYZ", &TLS_KEY);
+        let code = format!("ABCD-EFGH-{check}");
+        assert_ne!(check, "MB55");
+        assert!(validate_registration(&code, PANEL_UUID, "Panel", Some(&TLS_KEY)).is_err());
+    }
+
+    #[test]
     fn a_full_code_is_refused_without_tls() {
-        assert!(validate_registration("ABCD-EFGH-5FQ2", PANEL_UUID, "Panel", None).is_err());
+        assert!(validate_registration("ABCD-EFGH-MB55", PANEL_UUID, "Panel", None).is_err());
     }
 
     #[test]
