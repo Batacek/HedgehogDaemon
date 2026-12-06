@@ -7,6 +7,7 @@ mod grpc;
 mod health;
 mod pairing;
 mod storage;
+mod tls;
 
 use std::path::PathBuf;
 
@@ -43,6 +44,8 @@ struct Cli {
 enum Command {
     /// Issue a new one-time pairing code, replacing any unused one, and exit
     Pair,
+    /// Replace the self-signed TLS certificate and its key, print the new fingerprint, and exit
+    RotateCertificate,
 }
 
 #[tokio::main]
@@ -62,7 +65,7 @@ async fn main() {
     // problems unless asked for more.
     let log_level = if cli.debug {
         "debug".to_string()
-    } else if matches!(cli.command, Some(Command::Pair)) {
+    } else if cli.command.is_some() {
         "warn".to_string()
     } else {
         config.daemon.log_level.clone()
@@ -98,12 +101,68 @@ async fn main() {
 
     let code_file = pairing::code_file_path(&config.storage.sqlite_path);
 
+    // Validated at load time, so parsing cannot fail here.
+    let (tls_mode, legacy_tls_mode) =
+        tls::TlsMode::parse(&config.server.tls_mode).unwrap_or((tls::TlsMode::SelfSigned, false));
+
+    if matches!(cli.command, Some(Command::RotateCertificate)) {
+        match tls_mode {
+            tls::TlsMode::SelfSigned => {}
+            tls::TlsMode::Provided => {
+                eprintln!(
+                    "server.tls_mode is 'provided': replace the files at tls_cert_path and \
+                     tls_key_path yourself, then restart the daemon."
+                );
+                std::process::exit(1);
+            }
+            tls::TlsMode::Disabled => {
+                eprintln!("server.tls_mode is 'disabled', so there is no certificate to rotate.");
+                std::process::exit(1);
+            }
+        }
+        match tls::rotate_self_signed(&config.storage.sqlite_path) {
+            Ok(spki_sha256) => {
+                println!();
+                println!(
+                    "New key fingerprint: {}",
+                    tls::format_fingerprint(&spki_sha256)
+                );
+                println!(
+                    "Restart the daemon to use it, then confirm the new fingerprint in the panel."
+                );
+                return;
+            }
+            Err(e) => {
+                tracing::error!("Failed to rotate the TLS certificate: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let identity = match tls::load(
+        tls_mode,
+        &config.storage.sqlite_path,
+        &config.server.tls_cert_path,
+        &config.server.tls_key_path,
+        config.server.tls_require_post_quantum,
+    ) {
+        Ok(identity) => identity,
+        Err(e) => {
+            tracing::error!("Failed to set up TLS: {}", e);
+            std::process::exit(1);
+        }
+    };
+    let key_check = identity.as_ref().map(|id| id.key_check());
+
     if matches!(cli.command, Some(Command::Pair)) {
-        match pairing::issue(&db, &code_file) {
+        match pairing::issue(&db, &code_file, key_check.as_deref()) {
             Ok(issued) => {
                 println!();
                 println!("Pairing code: {}", issued.code);
                 println!("Valid until:  {} UTC, single use", issued.expires_at);
+                if let Some(identity) = &identity {
+                    println!("Key:          {}", identity.fingerprint());
+                }
                 println!("Written to:   {}", issued.file.display());
                 println!("Any code issued before this one no longer works.");
                 return;
@@ -113,6 +172,31 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+    }
+
+    match &identity {
+        Some(identity) => {
+            if legacy_tls_mode {
+                tracing::warn!(
+                    "server.tls_mode '{}' is from an earlier version and now means 'self-signed'; \
+                     set it to 'self-signed', 'provided' or 'disabled'.",
+                    config.server.tls_mode
+                );
+            }
+            tracing::info!(
+                "TLS 1.3, key exchange {}. Key fingerprint: {} (certificate {})",
+                if config.server.tls_require_post_quantum {
+                    "X25519MLKEM768 (post-quantum) only"
+                } else {
+                    "X25519MLKEM768 (post-quantum) with X25519 as a fallback"
+                },
+                identity.fingerprint(),
+                identity.cert_file.display()
+            );
+        }
+        None => tracing::warn!(
+            "TLS is disabled: tokens travel in plain text. Use this only for local development."
+        ),
     }
 
     // The daemon's identity lives in the database, not in daemon.toml, so it
@@ -130,7 +214,7 @@ async fn main() {
     // has a working one at hand rather than one that expired before they got to it.
     match db.has_trusted_panels() {
         Ok(true) => {}
-        Ok(false) => match pairing::issue(&db, &code_file) {
+        Ok(false) => match pairing::issue(&db, &code_file, key_check.as_deref()) {
             Ok(issued) => tracing::info!(
                 "No panel is paired yet. Pairing code: {} (valid until {} UTC, single use). \
                  Also written to {}; run `hedgehog-daemon pair` for a new one.",
@@ -163,7 +247,8 @@ async fn main() {
         }
     };
 
-    let service = MyDaemonService::new(db.clone(), daemon_uuid, code_file, health);
+    let service =
+        MyDaemonService::new(db.clone(), daemon_uuid, code_file, health).with_key_check(key_check);
 
     // Validated at load time, so this only fails if the config was swapped underneath us.
     let grpc_ip: IpAddr = match config.server.grpc_address.parse() {
@@ -187,13 +272,35 @@ async fn main() {
     tracing::info!("Starting gRPC server on {}", grpc_addr);
 
     // Every call passes the token check before it reaches a service.
-    let server = Server::builder()
+    let router = Server::builder()
         .layer(AuthLayer::new(db.clone()))
         .add_service(reflection_service)
-        .add_service(DaemonServiceServer::new(service))
-        .serve_with_shutdown(grpc_addr, shutdown_signal());
+        .add_service(DaemonServiceServer::new(service));
 
-    if let Err(e) = server.await {
+    let served = match identity {
+        Some(identity) => {
+            let listener = match tokio::net::TcpListener::bind(grpc_addr).await {
+                Ok(listener) => listener,
+                Err(e) => {
+                    tracing::error!("Failed to listen on {}: {}", grpc_addr, e);
+                    std::process::exit(1);
+                }
+            };
+            router
+                .serve_with_incoming_shutdown(
+                    tls::incoming(listener, identity.config),
+                    shutdown_signal(),
+                )
+                .await
+        }
+        None => {
+            router
+                .serve_with_shutdown(grpc_addr, shutdown_signal())
+                .await
+        }
+    };
+
+    if let Err(e) = served {
         tracing::error!("gRPC server failed: {}", e);
         std::process::exit(1);
     }
