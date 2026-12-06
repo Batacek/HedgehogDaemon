@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
+use hmac::{Hmac, Mac};
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -84,22 +85,31 @@ impl TlsIdentity {
     pub fn fingerprint(&self) -> String {
         format_fingerprint(&self.spki_sha256)
     }
-
-    /// The check part of the pairing code for this key.
-    pub fn key_check(&self) -> String {
-        key_check(&self.spki_sha256)
-    }
 }
 
 pub fn format_fingerprint(spki_sha256: &[u8; 32]) -> String {
     format!("SHA256:{}", STANDARD_NO_PAD.encode(spki_sha256))
 }
 
-/// Four characters from the pairing alphabet derived from the key's SHA-256: the first five
-/// bytes as a big-endian number, written in base 31 with the least significant digit first.
-/// The panel computes the same from the key it sees.
-pub fn key_check(spki_sha256: &[u8; 32]) -> String {
-    let mut n = spki_sha256[..5]
+/// Domain separation for [`key_check`], so the tag means nothing in any other protocol.
+const KEY_CHECK_LABEL: &[u8] = b"hedgehog-pairing-key-check-v1";
+
+/// The third part of a pairing code: four characters from the pairing alphabet that bind the
+/// code's secret part to this key. It is HMAC-SHA256 keyed with the secret (normalized: upper
+/// case, no separators) over the label and the key's SHA-256; the first five bytes of the tag
+/// as a big-endian number, written in base 31 with the least significant digit first.
+///
+/// Keyed with the secret, the check cannot be matched offline by grinding keys: someone posing
+/// as the daemon does not know the secret before the panel sends it, and the panel sends it
+/// only once the check matches. The panel computes the same from the key it sees.
+pub fn key_check(secret: &str, spki_sha256: &[u8; 32]) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(pairing::normalize(secret).as_bytes())
+        .expect("HMAC takes a key of any length");
+    mac.update(KEY_CHECK_LABEL);
+    mac.update(spki_sha256);
+    let tag = mac.finalize().into_bytes();
+
+    let mut n = tag[..5]
         .iter()
         .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte));
     let base = pairing::ALPHABET.len() as u64;
@@ -463,32 +473,42 @@ mod tests {
 
     #[test]
     fn key_check_is_four_characters_of_the_pairing_alphabet() {
-        let check = key_check(&[0xAB; 32]);
+        let check = key_check("ABCD-EFGH", &[0xAB; 32]);
         assert_eq!(check.len(), KEY_CHECK_LENGTH);
         assert!(check.bytes().all(|b| pairing::ALPHABET.contains(&b)));
     }
 
     #[test]
-    fn key_check_follows_the_documented_encoding() {
-        // First five bytes 00 00 00 00 21 = 33 = 1 * 31 + 2, least significant digit first.
-        let mut hash = [0u8; 32];
-        hash[4] = 33;
-        let expected: String = [
-            pairing::ALPHABET[2],
-            pairing::ALPHABET[1],
-            pairing::ALPHABET[0],
-            pairing::ALPHABET[0],
-        ]
-        .iter()
-        .map(|b| *b as char)
-        .collect();
-
-        assert_eq!(key_check(&hash), expected);
+    fn key_check_matches_the_documented_vectors() {
+        // Computed independently with Python's hmac module; the panel tests use the same.
+        let pin = STANDARD_NO_PAD
+            .decode("9yj0wS5Gw3iLyzrPDX20F1PABn272ejTUAjg/R6vQTU")
+            .unwrap();
+        let hash: [u8; 32] = pin.try_into().unwrap();
+        assert_eq!(key_check("ABCD-EFGH", &hash), "EZ9J");
+        assert_eq!(key_check("K7QM-3XRA", &hash), "8UJF");
+        assert_eq!(key_check("ABCD-EFGH", &[0; 32]), "PYK5");
+        assert_eq!(key_check("ABCD-EFGH", &[0xAB; 32]), "MB55");
     }
 
     #[test]
-    fn key_check_differs_between_keys() {
-        assert_ne!(key_check(&[1; 32]), key_check(&[2; 32]));
+    fn key_check_ignores_how_the_secret_is_typed() {
+        assert_eq!(
+            key_check("abcd efgh", &[7; 32]),
+            key_check("ABCD-EFGH", &[7; 32])
+        );
+    }
+
+    #[test]
+    fn key_check_depends_on_the_key_and_the_secret() {
+        assert_ne!(
+            key_check("ABCD-EFGH", &[1; 32]),
+            key_check("ABCD-EFGH", &[2; 32])
+        );
+        assert_ne!(
+            key_check("ABCD-EFGH", &[1; 32]),
+            key_check("ABCD-EFGJ", &[1; 32])
+        );
     }
 
     #[test]
