@@ -26,6 +26,8 @@ All four have to pass, and CI runs them on every pull request. If `cargo fmt --c
 
 `proto/hedgehog.proto` is shared with the panel, which keeps an identical copy in [its repository](https://github.com/Batacek/HedgehogPanel). A change to it has to be made in both, with the version at the top of the file raised according to the rules written there, and with `PROTOCOL_VERSION` in `src/grpc/mod.rs` kept in step.
 
+CI checks that both copies are identical (`.github/workflows/proto.yml`). A pull request into `master` that changes the protocol fails that check until the panel's `master` has the same change. Give such a pull request the `protocol-change` label, which turns the failure into a warning, and merge it together with the panel's.
+
 ## Security
 
 Never put a token, a pairing code or a private key in a commit, an issue or a log you paste. To report a vulnerability, follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
