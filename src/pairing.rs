@@ -4,6 +4,11 @@
 //! read off this machine. The code is short enough to type, valid for a few
 //! minutes, usable once, and only its hash is ever stored. In return the panel
 //! gets a token it presents on every later call; of that too only the hash is kept.
+//!
+//! With TLS on, the code shown to the operator has a third part, such as `K7QM-3XRA-5FQ2`,
+//! that binds the first two parts to the daemon's key (see [`crate::tls::key_check`]). The
+//! panel checks it against the key it sees before sending the code, and sends only the first
+//! two parts. The daemon accepts the full code as well and then checks the third part itself.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -23,7 +28,7 @@ use crate::storage::db::{Database, NewTrustedPanel, Redemption};
 pub const CODE_TTL_MINUTES: i64 = 15;
 
 /// Letters and digits without the ones that are easy to misread: 0/O and 1/I/L.
-const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+pub(crate) const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
 const CODE_LENGTH: usize = 8;
 
@@ -108,10 +113,16 @@ pub fn code_file_path(sqlite_path: &str) -> PathBuf {
         .join(CODE_FILE_NAME)
 }
 
-/// Issues a new code, replacing any unused one, and writes it to `file`.
-pub fn issue(db: &Database, file: &Path) -> Result<IssuedCode> {
-    let code = generate_code();
-    let expires_at = db.replace_pairing_code(&hash_code(&code), CODE_TTL_MINUTES)?;
+/// Issues a new code, replacing any unused one, and writes it to `file`. With the TLS key's
+/// SHA-256 in `tls_key`, the code shown and written carries the key check as a third part;
+/// only the first two parts are stored.
+pub fn issue(db: &Database, file: &Path, tls_key: Option<&[u8; 32]>) -> Result<IssuedCode> {
+    let secret = generate_code();
+    let expires_at = db.replace_pairing_code(&hash_code(&secret), CODE_TTL_MINUTES)?;
+    let code = match tls_key {
+        Some(key) => format!("{secret}-{}", crate::tls::key_check(&secret, key)),
+        None => secret,
+    };
     write_code_file(file, &code, &expires_at)?;
     Ok(IssuedCode {
         code,
@@ -131,10 +142,14 @@ pub struct PanelRegistration {
 }
 
 /// Checks the shape of a registration request. The error is meant for the panel.
+///
+/// `tls_key` is the SHA-256 of this daemon's TLS key when TLS is on. A code sent with its
+/// third part must carry the check for that key; a panel normally sends the code without it.
 pub fn validate_registration(
     code: &str,
     panel_uuid: &str,
     display_name: &str,
+    tls_key: Option<&[u8; 32]>,
 ) -> std::result::Result<PanelRegistration, String> {
     if code.trim().is_empty() {
         return Err("one_time_code is required".to_string());
@@ -142,6 +157,24 @@ pub fn validate_registration(
     if code.len() > MAX_CODE_INPUT_LENGTH {
         return Err("one_time_code is too long".to_string());
     }
+
+    let normalized = normalize(code);
+    let code = if normalized.len() == CODE_LENGTH + crate::tls::KEY_CHECK_LENGTH {
+        let (secret, check) = normalized.split_at(CODE_LENGTH);
+        match tls_key {
+            Some(key) if check == crate::tls::key_check(secret, key) => secret.to_string(),
+            Some(_) => {
+                return Err(
+                    "the third part of one_time_code does not match this daemon's key".to_string(),
+                );
+            }
+            None => {
+                return Err("one_time_code has a key check, but this daemon has no TLS".to_string());
+            }
+        }
+    } else {
+        normalized
+    };
 
     let panel_uuid = match Uuid::parse_str(panel_uuid.trim()) {
         Ok(uuid) if !uuid.is_nil() => uuid.to_string(),
@@ -163,7 +196,7 @@ pub fn validate_registration(
     }
 
     Ok(PanelRegistration {
-        code: code.to_string(),
+        code,
         panel_uuid,
         display_name: display_name.to_string(),
     })
@@ -294,7 +327,7 @@ mod tests {
         let db = memory_db();
         let file = temp_file();
 
-        let issued = issue(&db, &file).unwrap();
+        let issued = issue(&db, &file, None).unwrap();
 
         let stored: String = db
             .with_connection(|c| {
@@ -311,7 +344,7 @@ mod tests {
         let db = memory_db();
         let file = temp_file();
 
-        issue(&db, &file).unwrap();
+        issue(&db, &file, None).unwrap();
 
         let minutes: i64 = db
             .with_connection(|c| {
@@ -332,8 +365,8 @@ mod tests {
         let db = memory_db();
         let file = temp_file();
 
-        issue(&db, &file).unwrap();
-        let second = issue(&db, &file).unwrap();
+        issue(&db, &file, None).unwrap();
+        let second = issue(&db, &file, None).unwrap();
 
         let unused: Vec<String> = db
             .with_connection(|c| {
@@ -351,7 +384,7 @@ mod tests {
         let db = memory_db();
         let file = temp_file();
 
-        let issued = issue(&db, &file).unwrap();
+        let issued = issue(&db, &file, None).unwrap();
 
         let contents = std::fs::read_to_string(&file).unwrap();
         assert!(contents.starts_with(&issued.code));
@@ -369,7 +402,61 @@ mod tests {
     const PANEL_UUID: &str = "6F9619FF-8B86-D011-B42D-00C04FC964FF";
 
     fn registration(code: &str) -> PanelRegistration {
-        validate_registration(code, PANEL_UUID, "Hedgehog Panel (test)").unwrap()
+        validate_registration(code, PANEL_UUID, "Hedgehog Panel (test)", None).unwrap()
+    }
+
+    /// A stand-in for the SHA-256 of a TLS key; `ABCD-EFGH` has the check `MB55` for it.
+    const TLS_KEY: [u8; 32] = [0xAB; 32];
+
+    #[test]
+    fn a_code_with_a_key_check_shows_three_parts_but_stores_two() {
+        let db = memory_db();
+        let file = temp_file();
+
+        let issued = issue(&db, &file, Some(&TLS_KEY)).unwrap();
+
+        let parts: Vec<&str> = issued.code.split('-').collect();
+        assert_eq!(parts.len(), 3);
+        let secret = format!("{}-{}", parts[0], parts[1]);
+        assert_eq!(parts[2], crate::tls::key_check(&secret, &TLS_KEY));
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .starts_with(&issued.code)
+        );
+        let request = validate_registration(&secret, PANEL_UUID, "Panel", Some(&TLS_KEY)).unwrap();
+        assert!(matches!(
+            register(&db, &file, &request).unwrap(),
+            Registration::Paired { .. }
+        ));
+    }
+
+    #[test]
+    fn a_full_code_with_the_right_check_is_reduced_to_its_secret() {
+        let request =
+            validate_registration("abcd efgh-mb55", PANEL_UUID, "Panel", Some(&TLS_KEY)).unwrap();
+        assert_eq!(request.code, "ABCDEFGH");
+    }
+
+    #[test]
+    fn a_full_code_with_another_check_is_refused() {
+        assert!(
+            validate_registration("ABCD-EFGH-WXYZ", PANEL_UUID, "Panel", Some(&TLS_KEY)).is_err()
+        );
+    }
+
+    #[test]
+    fn the_check_of_another_secret_is_refused() {
+        // Right for this key, but with another secret: the check is bound to both.
+        let check = crate::tls::key_check("WXYZ-WXYZ", &TLS_KEY);
+        let code = format!("ABCD-EFGH-{check}");
+        assert_ne!(check, "MB55");
+        assert!(validate_registration(&code, PANEL_UUID, "Panel", Some(&TLS_KEY)).is_err());
+    }
+
+    #[test]
+    fn a_full_code_is_refused_without_tls() {
+        assert!(validate_registration("ABCD-EFGH-MB55", PANEL_UUID, "Panel", None).is_err());
     }
 
     #[test]
@@ -392,7 +479,7 @@ mod tests {
 
     #[test]
     fn validation_canonicalizes_the_panel_uuid_and_trims_the_name() {
-        let request = validate_registration("ABCD-EFGH", PANEL_UUID, "  Panel  ").unwrap();
+        let request = validate_registration("ABCD-EFGH", PANEL_UUID, "  Panel  ", None).unwrap();
         assert_eq!(request.panel_uuid, PANEL_UUID.to_lowercase());
         assert_eq!(request.display_name, "Panel");
     }
@@ -418,7 +505,7 @@ forged log line",
         ];
         for (code, uuid, name) in cases {
             assert!(
-                validate_registration(code, uuid, name).is_err(),
+                validate_registration(code, uuid, name, None).is_err(),
                 "accepted code {code:?}, uuid {uuid:?}, name {name:?}"
             );
         }
@@ -427,14 +514,14 @@ forged log line",
     #[test]
     fn a_name_at_the_limit_is_accepted() {
         let name = "ř".repeat(MAX_DISPLAY_NAME_LENGTH);
-        assert!(validate_registration("ABCD-EFGH", PANEL_UUID, &name).is_ok());
+        assert!(validate_registration("ABCD-EFGH", PANEL_UUID, &name, None).is_ok());
     }
 
     #[test]
     fn registering_with_the_code_stores_only_the_token_hash_and_removes_the_file() {
         let db = memory_db();
         let file = temp_file();
-        let issued = issue(&db, &file).unwrap();
+        let issued = issue(&db, &file, None).unwrap();
 
         // Typed in lower case without the dash; still the same code.
         let result = register(
@@ -461,7 +548,7 @@ forged log line",
     fn a_wrong_code_keeps_the_file_until_the_code_is_discarded() {
         let db = memory_db();
         let file = temp_file();
-        issue(&db, &file).unwrap();
+        issue(&db, &file, None).unwrap();
 
         for _ in 1..MAX_FAILED_ATTEMPTS {
             let result = register(&db, &file, &registration("WRNG-CODE")).unwrap();

@@ -4,13 +4,19 @@
 log_level = "info"
 
 [server]
-# Loopback by default. The daemon has no TLS and no rate limiting yet, so it
-# should not listen on every interface until you have decided how to expose it.
+# Loopback by default. The daemon has no rate limiting yet, so it should not
+# listen on every interface until you have decided how to expose it.
 grpc_address = "127.0.0.1"
 grpc_port = 50051
-tls_mode = "optional"
+# self-signed: TLS with a certificate generated next to the database on first start.
+# provided:    TLS with the certificate and key below, for example from your own CA.
+# disabled:    plain HTTP/2, for local development only.
+tls_mode = "self-signed"
 tls_cert_path = "./certs/cert.pem"
 tls_key_path = "./certs/key.pem"
+# The hybrid post-quantum key exchange X25519MLKEM768 is always preferred. true also
+# refuses clients that only offer classical X25519 (a panel needs OpenSSL 3.5 or newer).
+tls_require_post_quantum = false
 rate_limit_rpm = 300
 
 [storage]

@@ -17,7 +17,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use tonic::Status;
-use tonic::body::BoxBody;
+use tonic::body::Body;
 use tonic::codegen::http;
 use tower::{Layer, Service};
 use uuid::Uuid;
@@ -164,7 +164,7 @@ pub struct AuthService<S> {
 
 impl<S, B> Service<http::Request<B>> for AuthService<S>
 where
-    S: Service<http::Request<B>, Response = http::Response<BoxBody>>,
+    S: Service<http::Request<B>, Response = http::Response<Body>>,
     S::Future: Send + 'static,
 {
     type Response = S::Response;
@@ -183,7 +183,7 @@ where
                 }
                 Box::pin(self.inner.call(request))
             }
-            Err(status) => Box::pin(async move { Ok(status.to_http()) }),
+            Err(status) => Box::pin(async move { Ok(status.into_http()) }),
         }
     }
 }

@@ -28,9 +28,13 @@ pub struct DaemonConfig {
 pub struct ServerConfig {
     pub grpc_address: String,
     pub grpc_port: u16,
+    /// `self-signed`, `provided` or `disabled`; see [`crate::tls::TlsMode`].
     pub tls_mode: String,
     pub tls_cert_path: String,
     pub tls_key_path: String,
+    /// Accept only the hybrid post-quantum key exchange, refusing clients without it.
+    #[serde(default)]
+    pub tls_require_post_quantum: bool,
     pub rate_limit_rpm: u32,
 }
 
@@ -85,9 +89,10 @@ impl Default for Config {
             server: ServerConfig {
                 grpc_address: "127.0.0.1".to_string(),
                 grpc_port: 50051,
-                tls_mode: "optional".to_string(),
+                tls_mode: "self-signed".to_string(),
                 tls_cert_path: "./certs/cert.pem".to_string(),
                 tls_key_path: "./certs/key.pem".to_string(),
+                tls_require_post_quantum: false,
                 rate_limit_rpm: 300,
             },
             storage: StorageConfig {
@@ -178,11 +183,10 @@ impl ConfigLoader {
             )));
         }
 
-        let valid_tls_modes = ["disabled", "optional", "required", "mtls"];
-        if !valid_tls_modes.contains(&config.server.tls_mode.as_str()) {
+        if crate::tls::TlsMode::parse(&config.server.tls_mode).is_none() {
             return Err(DaemonError::Config(format!(
-                "Invalid tls_mode '{}'. Valid values: {:?}",
-                config.server.tls_mode, valid_tls_modes
+                "Invalid tls_mode '{}'. Valid values: self-signed, provided, disabled",
+                config.server.tls_mode
             )));
         }
 

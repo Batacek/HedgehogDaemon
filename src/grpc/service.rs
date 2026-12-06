@@ -24,6 +24,8 @@ pub struct MyDaemonService {
     code_file: PathBuf,
     /// The host's latest CPU, memory and process figures.
     health: HealthMonitor,
+    /// SHA-256 of the TLS key, which the third part of pairing codes is bound to; `None` without TLS.
+    tls_key: Option<[u8; 32]>,
 }
 
 impl MyDaemonService {
@@ -39,7 +41,14 @@ impl MyDaemonService {
             daemon_uuid,
             code_file,
             health,
+            tls_key: None,
         }
+    }
+
+    /// Makes registration check the third part of a pairing code against this TLS key.
+    pub fn with_tls_key(mut self, tls_key: Option<[u8; 32]>) -> Self {
+        self.tls_key = tls_key;
+        self
     }
 
     /// Seconds elapsed since the daemon started.
@@ -82,6 +91,7 @@ impl DaemonService for MyDaemonService {
             &request.one_time_code,
             &request.panel_uuid,
             &request.panel_display_name,
+            self.tls_key.as_ref(),
         )
         .map_err(Status::invalid_argument)?;
 
@@ -252,7 +262,7 @@ mod tests {
     #[tokio::test]
     async fn register_panel_with_the_code_returns_a_token_and_the_daemon_uuid() {
         let (service, file) = service();
-        let issued = pairing::issue(&service.db, &file).unwrap();
+        let issued = pairing::issue(&service.db, &file, None).unwrap();
 
         let response = service
             .register_panel(request(&issued.code, PANEL_UUID))
@@ -269,7 +279,7 @@ mod tests {
     #[tokio::test]
     async fn register_panel_with_a_wrong_code_reveals_nothing() {
         let (service, file) = service();
-        pairing::issue(&service.db, &file).unwrap();
+        pairing::issue(&service.db, &file, None).unwrap();
 
         let response = service
             .register_panel(request("WRNG-CODE", PANEL_UUID))
@@ -289,7 +299,7 @@ mod tests {
     #[tokio::test]
     async fn register_panel_with_a_malformed_request_is_invalid_argument() {
         let (service, file) = service();
-        pairing::issue(&service.db, &file).unwrap();
+        pairing::issue(&service.db, &file, None).unwrap();
 
         let status = service
             .register_panel(request("ABCD-EFGH", "not-a-uuid"))
@@ -334,7 +344,7 @@ mod tests {
 
     async fn paired_service() -> (MyDaemonService, PathBuf) {
         let (service, file) = service();
-        let issued = pairing::issue(&service.db, &file).unwrap();
+        let issued = pairing::issue(&service.db, &file, None).unwrap();
         service
             .register_panel(request(&issued.code, PANEL_UUID))
             .await

@@ -17,11 +17,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    tonic_build::configure()
+    tonic_prost_build::configure()
         .out_dir("src/grpc")
         // Emit the encoded descriptor set so the server can expose gRPC reflection.
         .file_descriptor_set_path(out_dir.join("hedgehog_descriptor.bin"))
-        .compile(&["proto/hedgehog.proto"], &["proto"])?;
+        .compile_protos(&["proto/hedgehog.proto"], &["proto"])?;
 
     // Ensure the hedgehog directory exists and create mod.rs
     fs::create_dir_all("src/grpc/hedgehog")?;
