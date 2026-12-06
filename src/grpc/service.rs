@@ -24,8 +24,8 @@ pub struct MyDaemonService {
     code_file: PathBuf,
     /// The host's latest CPU, memory and process figures.
     health: HealthMonitor,
-    /// The third part of pairing codes, derived from the TLS key; `None` without TLS.
-    key_check: Option<String>,
+    /// SHA-256 of the TLS key, which the third part of pairing codes is bound to; `None` without TLS.
+    tls_key: Option<[u8; 32]>,
 }
 
 impl MyDaemonService {
@@ -41,13 +41,13 @@ impl MyDaemonService {
             daemon_uuid,
             code_file,
             health,
-            key_check: None,
+            tls_key: None,
         }
     }
 
-    /// Makes registration check the third part of a pairing code against `key_check`.
-    pub fn with_key_check(mut self, key_check: Option<String>) -> Self {
-        self.key_check = key_check;
+    /// Makes registration check the third part of a pairing code against this TLS key.
+    pub fn with_tls_key(mut self, tls_key: Option<[u8; 32]>) -> Self {
+        self.tls_key = tls_key;
         self
     }
 
@@ -91,7 +91,7 @@ impl DaemonService for MyDaemonService {
             &request.one_time_code,
             &request.panel_uuid,
             &request.panel_display_name,
-            self.key_check.as_deref(),
+            self.tls_key.as_ref(),
         )
         .map_err(Status::invalid_argument)?;
 
