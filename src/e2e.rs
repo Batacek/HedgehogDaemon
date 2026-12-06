@@ -60,7 +60,6 @@ struct Daemon {
     addr: std::net::SocketAddr,
     /// The daemon's key, as a panel pins it; `None` without TLS.
     spki_sha256: Option<[u8; 32]>,
-    key_check: Option<String>,
 }
 
 impl Daemon {
@@ -77,18 +76,17 @@ impl Daemon {
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("daemon.db").to_string_lossy().into_owned();
         let identity = tls::load(mode, &db_path, "", "", require_post_quantum).unwrap();
-        let key_check = identity.as_ref().map(|id| id.key_check());
         let spki_sha256 = identity.as_ref().map(|id| id.spki_sha256);
 
         let code_file = dir.join("pairing-code");
-        let code = pairing::issue(&db, &code_file, key_check.as_deref())
+        let code = pairing::issue(&db, &code_file, spki_sha256.as_ref())
             .unwrap()
             .code;
 
         // The real sampler, so DetailedHealth answers with real figures.
         let health = HealthMonitor::start(Duration::from_secs(1)).await.unwrap();
         let service = MyDaemonService::new(db.clone(), uuid.clone(), code_file.clone(), health)
-            .with_key_check(key_check.clone());
+            .with_tls_key(spki_sha256);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -132,13 +130,12 @@ impl Daemon {
             server,
             addr,
             spki_sha256,
-            key_check,
         }
     }
 
     /// Issues a new code, as `hedgehog-daemon pair` does.
     fn new_code(&self) -> String {
-        pairing::issue(&self.db, &self.code_file, self.key_check.as_deref())
+        pairing::issue(&self.db, &self.code_file, self.spki_sha256.as_ref())
             .unwrap()
             .code
     }
@@ -776,7 +773,11 @@ async fn the_code_carries_the_check_of_the_key_the_client_sees() {
     let parts: Vec<&str> = daemon.code.split('-').collect();
 
     assert_eq!(parts.len(), 3);
-    assert_eq!(parts[2], tls::key_check(&daemon.spki_sha256.unwrap()));
+    let secret = format!("{}-{}", parts[0], parts[1]);
+    assert_eq!(
+        parts[2],
+        tls::key_check(&secret, &daemon.spki_sha256.unwrap())
+    );
 }
 
 #[tokio::test]
@@ -794,8 +795,12 @@ async fn a_panel_sends_the_code_without_its_check_and_pairs() {
 async fn a_code_with_the_check_of_another_key_is_a_bad_request() {
     let mut daemon = Daemon::start().await;
     let secret = daemon.code.rsplit_once('-').unwrap().0.to_string();
-    let other_check = tls::key_check(&[0x5A; 32]);
-    assert_ne!(Some(other_check.clone()), daemon.key_check);
+    let other_check = tls::key_check(&secret, &[0x5A; 32]);
+    let own_check = daemon.code.rsplit_once('-').unwrap().1;
+    if other_check == own_check {
+        // One chance in 923,521 that another key has the same check for this secret.
+        return;
+    }
 
     let status = daemon
         .try_register(&format!("{secret}-{other_check}"), PANEL)
