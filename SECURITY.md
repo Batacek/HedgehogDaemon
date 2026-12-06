@@ -17,7 +17,7 @@ Without rate limiting the daemon should not be reachable from networks you do no
 
 ## What is in place
 
-- **TLS 1.3** on every connection unless `tls_mode = "disabled"`. The daemon brings its own certificate and the panel pins the certificate's public key when it pairs. The pairing code carries a check of that key, which the panel compares with the key it sees before it sends the code, so someone in between cannot pair in the daemon's place.
+- **TLS 1.3** on every connection unless `tls_mode = "disabled"`. The daemon brings its own certificate and the panel pins the certificate's public key when it pairs. The third part of the pairing code is an HMAC of that key, keyed with the code's secret part. The panel checks the key it sees against it before it sends the secret part. Someone in between cannot compute a matching check for their own key without the secret, so they get one blind guess per pairing attempt (one in 923,521). A wrong guess makes the panel stop without sending anything.
 
 - Every call except the public health check and the pairing itself needs `authorization: Bearer <token>` and `x-panel-uuid`. A call that does not is turned away before it reaches a service, and so is any method added later until it is deliberately opened.
 - Tokens are 32 random bytes from the operating system, and pairing codes are eight characters from the operating system's random source. A code is valid for 15 minutes and works once.
@@ -33,6 +33,7 @@ Without rate limiting the daemon should not be reachable from networks you do no
 | Key exchange | Hybrid `X25519MLKEM768` (ML-KEM-768, FIPS 203, combined with X25519) | Traffic recorded today cannot be decrypted later with a quantum computer. As a hybrid it stays as strong as X25519 even if ML-KEM were ever broken. |
 | Encryption of the traffic | AES-256-GCM or ChaCha20-Poly1305 | Quantum attacks on symmetric ciphers at best halve their strength, and 256-bit keys leave a wide margin. AES-128-GCM is not offered. |
 | Pinned fingerprint, stored hashes | SHA-256 | Known quantum algorithms do not make finding a matching SHA-256 hash practical. |
+| Key check in the pairing code | HMAC-SHA256 keyed with the code's secret part | A symmetric construction. What limits it is its four characters, not quantum computers. |
 
 **Not post-quantum yet: the certificate's signature (ECDSA P-256 with SHA-256)**
 
