@@ -40,7 +40,7 @@ No panel is paired yet. Pairing code: K7QM-3XRA-5FQ2 (valid until 2026-11-21 16:
 
 The code is also written to `./data/pairing-code`, readable by the daemon's own account only. Enter all of it in the panel when you pair the node (see [Connecting a daemon to the panel](https://github.com/Batacek/HedgehogPanel#connecting-a-daemon-to-the-panel)).
 
-- The third part is a check of the daemon's TLS key. The panel compares it with the key it sees before it sends the code, and sends only the first two parts, so someone between the panel and the daemon cannot pair in the daemon's place. Without TLS the code has only two parts.
+- The third part ties the first two to the daemon's TLS key. Before the panel sends the code, it checks the key it sees against the third part, and then sends only the first two parts. Someone between the panel and the daemon has a different key, and without the first two parts cannot work out a third part that matches it. Without TLS the code has only two parts.
 - A code is valid for 15 minutes and works once. Case and the dashes do not matter.
 - To get a new code, run `cargo run -- pair`, or `hedgehog-daemon pair` for an installed binary. It replaces any unused code.
 - Five wrong codes discard the current code, so it cannot be guessed by trying. Issue a new one.
@@ -56,7 +56,11 @@ By default the daemon generates an ECDSA P-256 key and a self-signed certificate
 Key fingerprint: SHA256:9yj0wS5Gw3iLyzrPDX20F1PABn272ejTUAjg/R6vQTU
 ```
 
-It is the SHA-256 of the certificate's public key (SubjectPublicKeyInfo) in Base64, the way SSH shows keys. The third part of the pairing code is derived from the same hash: its first five bytes as a big-endian number, written as four characters of the code alphabet `ABCDEFGHJKMNPQRSTUVWXYZ23456789` (base 31, least significant digit first).
+It is the SHA-256 of the certificate's public key (SubjectPublicKeyInfo) in Base64, the way SSH shows keys.
+
+The third part of the pairing code is an HMAC-SHA256 of that hash, keyed with the first two parts of the code (upper case, without the dash), over `hedgehog-pairing-key-check-v1` followed by the 32 bytes of the hash. Its first five bytes are read as a big-endian number and written as four characters of the code alphabet `ABCDEFGHJKMNPQRSTUVWXYZ23456789` (base 31, least significant digit first).
+
+Because the check is keyed with the secret part of the code, it cannot be worked out in advance. Someone posing as the daemon gets one blind guess per pairing attempt, with a chance of one in 923,521. A wrong guess costs the operator nothing, because the panel stops before it sends the code.
 
 - **Cryptography:** TLS 1.3 only, AES-256-GCM or ChaCha20-Poly1305, and the hybrid post-quantum key exchange `X25519MLKEM768`. Clients without ML-KEM fall back to `X25519`, which the daemon logs as a warning; `tls_require_post_quantum = true` refuses them. A panel needs OpenSSL 3.5 or newer for the hybrid. [SECURITY.md](SECURITY.md) explains why the certificate's signature is not post-quantum yet.
 - **Rotation:** `hedgehog-daemon rotate-certificate` replaces the generated key and certificate and prints the new fingerprint. Restart the daemon, then confirm the new fingerprint in the panel.
