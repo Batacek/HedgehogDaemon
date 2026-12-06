@@ -152,10 +152,10 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let key_check = identity.as_ref().map(|id| id.key_check());
+    let tls_key = identity.as_ref().map(|id| id.spki_sha256);
 
     if matches!(cli.command, Some(Command::Pair)) {
-        match pairing::issue(&db, &code_file, key_check.as_deref()) {
+        match pairing::issue(&db, &code_file, tls_key.as_ref()) {
             Ok(issued) => {
                 println!();
                 println!("Pairing code: {}", issued.code);
@@ -214,7 +214,7 @@ async fn main() {
     // has a working one at hand rather than one that expired before they got to it.
     match db.has_trusted_panels() {
         Ok(true) => {}
-        Ok(false) => match pairing::issue(&db, &code_file, key_check.as_deref()) {
+        Ok(false) => match pairing::issue(&db, &code_file, tls_key.as_ref()) {
             Ok(issued) => tracing::info!(
                 "No panel is paired yet. Pairing code: {} (valid until {} UTC, single use). \
                  Also written to {}; run `hedgehog-daemon pair` for a new one.",
@@ -248,7 +248,7 @@ async fn main() {
     };
 
     let service =
-        MyDaemonService::new(db.clone(), daemon_uuid, code_file, health).with_key_check(key_check);
+        MyDaemonService::new(db.clone(), daemon_uuid, code_file, health).with_tls_key(tls_key);
 
     // Validated at load time, so this only fails if the config was swapped underneath us.
     let grpc_ip: IpAddr = match config.server.grpc_address.parse() {
