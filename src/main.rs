@@ -181,7 +181,7 @@ async fn main() {
 
     let reflection_service = tonic_reflection::server::Builder::configure()
         .register_encoded_file_descriptor_set(crate::grpc::FILE_DESCRIPTOR_SET)
-        .build()
+        .build_v1()
         .expect("Failed to build gRPC reflection service");
 
     tracing::info!("Starting gRPC server on {}", grpc_addr);
