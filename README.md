@@ -79,6 +79,7 @@ Because the check is keyed with the secret part of the code, it cannot be worked
 | `server.tls_mode` | `self-signed` | `self-signed`, `provided` or `disabled`. Values from earlier versions (`optional`, `required`, `mtls`) mean `self-signed` |
 | `server.tls_cert_path`, `server.tls_key_path` | `./certs/cert.pem`, `./certs/key.pem` | Certificate and key for `tls_mode = "provided"` (PEM) |
 | `server.tls_require_post_quantum` | `false` | Accept only the hybrid post-quantum key exchange |
+| `server.reflection` | `false` | Serve gRPC reflection, so that development tools such as `grpcurl` can list the daemon's calls. They still need the token and UUID of a paired panel |
 | `storage.sqlite_path` | `./data/daemon.db` | The database, and the directory the pairing code and the generated certificate are written to |
 | `metrics.collection_interval_seconds` | `5` | How often the host's load is sampled |
 
