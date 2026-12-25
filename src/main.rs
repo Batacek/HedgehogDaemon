@@ -14,15 +14,12 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
-use crate::auth::AuthLayer;
 use crate::config::ConfigLoader;
-use crate::grpc::hedgehog::v1::daemon_service_server::DaemonServiceServer;
 use crate::grpc::service::MyDaemonService;
 use crate::health::HealthMonitor;
 use crate::storage::db::Database;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
-use tonic::transport::Server;
 
 /// Hedgehog Daemon — lightweight server management agent
 #[derive(Parser, Debug)]
@@ -264,18 +261,16 @@ async fn main() {
     };
     let grpc_addr = SocketAddr::new(grpc_ip, config.server.grpc_port);
 
-    let reflection_service = tonic_reflection::server::Builder::configure()
-        .register_encoded_file_descriptor_set(crate::grpc::FILE_DESCRIPTOR_SET)
-        .build_v1()
-        .expect("Failed to build gRPC reflection service");
+    if config.server.reflection {
+        tracing::info!(
+            "gRPC reflection is on (server.reflection). It is meant for development and \
+             answers only paired panels."
+        );
+    }
 
     tracing::info!("Starting gRPC server on {}", grpc_addr);
 
-    // Every call passes the token check before it reaches a service.
-    let router = Server::builder()
-        .layer(AuthLayer::new(db.clone()))
-        .add_service(reflection_service)
-        .add_service(DaemonServiceServer::new(service));
+    let router = grpc::router(db.clone(), service, config.server.reflection);
 
     let served = match identity {
         Some(identity) => {

@@ -26,15 +26,14 @@ use rustls::{ClientConfig, DigitallySignedStruct, NamedGroup, SignatureScheme};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-use tonic::transport::{Channel, Endpoint, Server};
+use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request};
+use tonic_reflection::pb::{v1 as reflection, v1alpha as reflection_v1alpha};
 
-use crate::auth::AuthLayer;
 use crate::grpc::hedgehog::v1 as pb;
 use crate::grpc::hedgehog::v1::daemon_service_client::DaemonServiceClient;
-use crate::grpc::hedgehog::v1::daemon_service_server::DaemonServiceServer;
 use crate::grpc::service::MyDaemonService;
-use crate::grpc::{DAEMON_VERSION, PROTOCOL_VERSION};
+use crate::grpc::{self, DAEMON_VERSION, PROTOCOL_VERSION};
 use crate::health::HealthMonitor;
 use crate::pairing;
 use crate::storage::db::Database;
@@ -56,6 +55,8 @@ struct Daemon {
     code_file: PathBuf,
     dir: PathBuf,
     client: DaemonServiceClient<Channel>,
+    /// The connection under `client`, for calling services other than the daemon's own.
+    channel: Channel,
     server: tokio::task::JoinHandle<()>,
     addr: std::net::SocketAddr,
     /// The daemon's key, as a panel pins it; `None` without TLS.
@@ -65,10 +66,15 @@ struct Daemon {
 impl Daemon {
     /// A daemon as it starts by default: TLS with a generated certificate.
     async fn start() -> Self {
-        Self::start_with(TlsMode::SelfSigned, false).await
+        Self::start_with(TlsMode::SelfSigned, false, false).await
     }
 
-    async fn start_with(mode: TlsMode, require_post_quantum: bool) -> Self {
+    /// The default daemon with `server.reflection` set as given.
+    async fn start_with_reflection(reflection: bool) -> Self {
+        Self::start_with(TlsMode::SelfSigned, false, reflection).await
+    }
+
+    async fn start_with(mode: TlsMode, require_post_quantum: bool, reflection: bool) -> Self {
         let db = Database::open_in_memory().unwrap();
         let uuid = db.load_or_create_daemon_uuid().unwrap();
 
@@ -90,9 +96,7 @@ impl Daemon {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let router = Server::builder()
-            .layer(AuthLayer::new(db.clone()))
-            .add_service(DaemonServiceServer::new(service));
+        let router = grpc::router(db.clone(), service, reflection);
         let server = tokio::spawn(async move {
             match identity {
                 Some(identity) => router
@@ -126,7 +130,8 @@ impl Daemon {
             code,
             code_file,
             dir,
-            client: DaemonServiceClient::new(channel),
+            client: DaemonServiceClient::new(channel.clone()),
+            channel,
             server,
             addr,
             spki_sha256,
@@ -195,6 +200,32 @@ impl Daemon {
             ))
             .await
             .map(tonic::Response::into_inner)
+    }
+
+    /// Asks for the list of services over gRPC reflection, as grpcurl does.
+    async fn reflected_services(
+        &self,
+        panel: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<Vec<String>, tonic::Status> {
+        use reflection::server_reflection_client::ServerReflectionClient;
+        use reflection::server_reflection_request::MessageRequest;
+        use reflection::server_reflection_response::MessageResponse;
+
+        let list = tokio_stream::iter([reflection::ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(MessageRequest::ListServices(String::new())),
+        }]);
+        let mut answers = ServerReflectionClient::new(self.channel.clone())
+            .server_reflection_info(authenticated(list, panel, token))
+            .await?
+            .into_inner();
+        match answers.message().await?.unwrap().message_response {
+            Some(MessageResponse::ListServicesResponse(list)) => {
+                Ok(list.service.into_iter().map(|s| s.name).collect())
+            }
+            other => panic!("not a list of services: {other:?}"),
+        }
     }
 
     fn last_seen(&self, panel: &str) -> Option<String> {
@@ -698,6 +729,83 @@ async fn calls_that_are_not_implemented_say_so_to_a_paired_panel_and_ask_others_
     assert_eq!(stranger.code(), Code::Unauthenticated);
 }
 
+// ---------- reflection ----------
+
+#[tokio::test]
+async fn reflection_is_closed_without_full_access_whether_it_is_on_or_off() {
+    for on in [true, false] {
+        let mut daemon = Daemon::start_with_reflection(on).await;
+        let token = daemon.pair(PANEL).await;
+
+        // The same answers on and off, so they do not tell which it is.
+        let cases = [
+            (None, None, Code::Unauthenticated),
+            (Some(PANEL), Some("forged"), Code::Unauthenticated),
+            (
+                Some(OTHER_PANEL),
+                Some(token.as_str()),
+                Code::PermissionDenied,
+            ),
+        ];
+        for (panel, bearer, expected) in cases {
+            let status = daemon.reflected_services(panel, bearer).await.unwrap_err();
+            assert_eq!(
+                status.code(),
+                expected,
+                "reflection {on}, panel {panel:?} with token {bearer:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn reflection_lists_the_service_to_a_paired_panel_when_it_is_on() {
+    let mut daemon = Daemon::start_with_reflection(true).await;
+    let token = daemon.pair(PANEL).await;
+
+    let services = daemon
+        .reflected_services(Some(PANEL), Some(&token))
+        .await
+        .unwrap();
+
+    assert!(
+        services.contains(&"hedgehog.v1.DaemonService".to_string()),
+        "{services:?}"
+    );
+}
+
+#[tokio::test]
+async fn reflection_is_not_served_when_it_is_off() {
+    let mut daemon = Daemon::start_with_reflection(false).await;
+    let token = daemon.pair(PANEL).await;
+
+    let status = daemon
+        .reflected_services(Some(PANEL), Some(&token))
+        .await
+        .unwrap_err();
+
+    assert_eq!(status.code(), Code::Unimplemented);
+}
+
+/// Older tools ask over `v1alpha`, which the daemon does not serve.
+#[tokio::test]
+async fn the_older_reflection_path_needs_a_token_too() {
+    use reflection_v1alpha::server_reflection_client::ServerReflectionClient;
+
+    for on in [true, false] {
+        let daemon = Daemon::start_with_reflection(on).await;
+
+        let status = ServerReflectionClient::new(daemon.channel.clone())
+            .server_reflection_info(tokio_stream::iter([
+                reflection_v1alpha::ServerReflectionRequest::default(),
+            ]))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), Code::Unauthenticated, "reflection {on}");
+    }
+}
+
 // ----- TLS -----
 
 #[tokio::test]
@@ -733,7 +841,7 @@ async fn a_client_without_ml_kem_still_connects_by_default() {
 
 #[tokio::test]
 async fn requiring_post_quantum_refuses_a_client_without_ml_kem() {
-    let daemon = Daemon::start_with(TlsMode::SelfSigned, true).await;
+    let daemon = Daemon::start_with(TlsMode::SelfSigned, true, false).await;
     let pin = daemon.spki_sha256.unwrap();
 
     let classical = handshake_group(
@@ -820,7 +928,7 @@ async fn a_code_with_the_check_of_another_key_is_a_bad_request() {
 
 #[tokio::test]
 async fn without_tls_the_daemon_still_pairs_for_development() {
-    let mut daemon = Daemon::start_with(TlsMode::Disabled, false).await;
+    let mut daemon = Daemon::start_with(TlsMode::Disabled, false, false).await;
     assert!(daemon.spki_sha256.is_none());
     assert_eq!(daemon.code.split('-').count(), 2);
 

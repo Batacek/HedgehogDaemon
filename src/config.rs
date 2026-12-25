@@ -35,6 +35,10 @@ pub struct ServerConfig {
     /// Accept only the hybrid post-quantum key exchange, refusing clients without it.
     #[serde(default)]
     pub tls_require_post_quantum: bool,
+    /// Serve gRPC reflection, which tells development tools what calls the daemon has.
+    /// Off when the key is missing, so config files from earlier versions keep it off.
+    #[serde(default)]
+    pub reflection: bool,
     pub rate_limit_rpm: u32,
 }
 
@@ -93,6 +97,7 @@ impl Default for Config {
                 tls_cert_path: "./certs/cert.pem".to_string(),
                 tls_key_path: "./certs/key.pem".to_string(),
                 tls_require_post_quantum: false,
+                reflection: false,
                 rate_limit_rpm: 300,
             },
             storage: StorageConfig {
@@ -291,6 +296,39 @@ mod tests {
         let mut cfg = valid_config();
         cfg.server.grpc_address = "::1".to_string();
         assert!(ConfigLoader::validate(&cfg).is_ok());
+    }
+
+    /// The default configuration as a file, for tests that change what the file says.
+    fn config_file() -> toml::Table {
+        toml::Table::try_from(valid_config()).unwrap()
+    }
+
+    #[test]
+    fn test_reflection_is_off_by_default() {
+        let shipped: Config = toml::from_str(include_str!("../daemon.toml")).unwrap();
+        assert!(!shipped.server.reflection);
+        assert!(!valid_config().server.reflection);
+    }
+
+    #[test]
+    fn test_reflection_is_off_when_the_key_is_missing() {
+        let mut file = config_file();
+        let server = file["server"].as_table_mut().unwrap();
+        assert!(server.remove("reflection").is_some());
+
+        let cfg: Config = file.try_into().unwrap();
+
+        assert!(!cfg.server.reflection);
+    }
+
+    #[test]
+    fn test_reflection_can_be_turned_on() {
+        let mut file = config_file();
+        file["server"]["reflection"] = true.into();
+
+        let cfg: Config = file.try_into().unwrap();
+
+        assert!(cfg.server.reflection);
     }
 
     #[test]
