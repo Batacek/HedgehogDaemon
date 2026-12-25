@@ -22,6 +22,7 @@ Without rate limiting the daemon should not be reachable from networks you do no
 - Every call except the public health check and the pairing itself needs `authorization: Bearer <token>` and `x-panel-uuid`. A call that does not is turned away before it reaches a service, and so is any method added later until it is deliberately opened.
 - Tokens are 32 random bytes from the operating system, and pairing codes are eight characters from the operating system's random source. A code is valid for 15 minutes and works once.
 - A valid token presented under another panel UUID, which is what a reinstalled panel looks like, may only handshake. It cannot read the load of the host or do anything else until it is paired again with a new code.
+- gRPC reflection, which lists the daemon's calls for development tools, is off unless `server.reflection` is `true`. Even then it answers only a paired panel with full access.
 - Pairing requests are checked for shape before they are looked at, and the panel's display name cannot contain control characters that could forge log lines.
 
 ## Cryptography
