@@ -3,6 +3,15 @@
 pub mod hedgehog;
 pub mod service;
 
+use tonic::transport::Server;
+use tonic::transport::server::Router;
+use tower::layer::util::{Identity, Stack};
+
+use crate::auth::AuthLayer;
+use crate::storage::db::Database;
+use hedgehog::v1::daemon_service_server::DaemonServiceServer;
+use service::MyDaemonService;
+
 pub const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("hedgehog_descriptor");
 
 /// Version of the wire protocol defined in `proto/hedgehog.proto`.
@@ -15,3 +24,26 @@ pub const PROTOCOL_VERSION: &str = "2.0.0";
 /// This daemon's own release version, reported by `Handshake`. Informational only:
 /// compatibility is decided by [`PROTOCOL_VERSION`].
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Everything the daemon serves, behind [`AuthLayer`].
+///
+/// The layer belongs to the server and wraps the whole set of routes, so every call passes
+/// the token check before it reaches a service. That includes calls to services that are not
+/// there: without a token, nobody can tell whether `reflection` is on.
+pub fn router(
+    db: Database,
+    service: MyDaemonService,
+    reflection: bool,
+) -> Router<Stack<AuthLayer, Identity>> {
+    let reflection_service = reflection.then(|| {
+        tonic_reflection::server::Builder::configure()
+            .register_encoded_file_descriptor_set(FILE_DESCRIPTOR_SET)
+            .build_v1()
+            .expect("Failed to build gRPC reflection service")
+    });
+
+    Server::builder()
+        .layer(AuthLayer::new(db))
+        .add_service(DaemonServiceServer::new(service))
+        .add_optional_service(reflection_service)
+}
