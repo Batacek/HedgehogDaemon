@@ -17,6 +17,9 @@ tls_key_path = "./certs/key.pem"
 # The hybrid post-quantum key exchange X25519MLKEM768 is always preferred. true also
 # refuses clients that only offer classical X25519 (a panel needs OpenSSL 3.5 or newer).
 tls_require_post_quantum = false
+# gRPC reflection, for development: true lets tools such as grpcurl ask the daemon which
+# calls it has. They still have to send the token and the UUID of a paired panel.
+reflection = false
 rate_limit_rpm = 300
 
 [storage]

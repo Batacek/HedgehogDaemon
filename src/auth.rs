@@ -380,7 +380,6 @@ mod tests {
     async fn the_layer_guards_a_running_server() {
         use crate::grpc::hedgehog::v1 as pb;
         use crate::grpc::hedgehog::v1::daemon_service_client::DaemonServiceClient;
-        use crate::grpc::hedgehog::v1::daemon_service_server::DaemonServiceServer;
         use crate::grpc::service::MyDaemonService;
         use crate::health::{HealthMonitor, HostHealth};
 
@@ -395,12 +394,7 @@ mod tests {
             "unused".into(),
             HealthMonitor::fixed(HostHealth::EXAMPLE),
         );
-        tokio::spawn(
-            tonic::transport::Server::builder()
-                .layer(AuthLayer::new(db))
-                .add_service(DaemonServiceServer::new(service))
-                .serve(addr),
-        );
+        tokio::spawn(crate::grpc::router(db, service, false).serve(addr));
 
         let mut client = loop {
             match DaemonServiceClient::connect(format!("http://{addr}")).await {
